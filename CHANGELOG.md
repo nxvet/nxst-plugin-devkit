@@ -5,7 +5,7 @@ All notable changes to `@nxvet/nxst-plugin-devkit` are recorded here. The packag
 `CaptureProfile`) and the command-line flags of `runSimulator` / `runCapture` are the public
 contract.
 
-## 1.3.0 — unreleased
+## 1.3.0 — 2026-12-30
 
 Both tools now also work for an analyzer that listens (itself or through its middleware) while the
 receiver connects to it. Profiles written for 1.2.0 behave exactly as before.
