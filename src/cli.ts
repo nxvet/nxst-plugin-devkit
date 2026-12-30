@@ -6,6 +6,8 @@
 // object and never call `process.exit`, so a test can run them in-process with in-memory streams.
 // Only the thin `runSimulator` / `runCapture` wrappers touch `process`.
 import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import { clearLine, cursorTo } from 'node:readline'
 import type { Interface } from 'node:readline'
@@ -14,7 +16,7 @@ import type { Readable, Writable } from 'node:stream'
 import type { CaptureOptions, CaptureProfile } from './capture.ts'
 import { MAX_SEED } from './random.ts'
 import { validatePatientId } from './repl.ts'
-import type { SimulatorOptions, SimulatorProfile } from './simulator.ts'
+import type { ConnectionModel, SimulatorOptions, SimulatorProfile } from './simulator.ts'
 
 /** The streams and clock a core module is allowed to use. */
 export interface Io {
@@ -41,6 +43,15 @@ export class UsageError extends Error {
 
 /** The largest delay `setTimeout` accepts (about 24.8 days). */
 export const MAX_TIMER_MS = 2_147_483_647
+
+/** Where a simulator of the `listen` model listens unless told otherwise: this machine only. */
+export const DEFAULT_BIND = '127.0.0.1'
+
+/**
+ * How long a send waits for the receiver to connect (`listen` model) unless told otherwise. Longer
+ * than the minute or so a receiver backs off to between two attempts.
+ */
+export const DEFAULT_CONNECT_WAIT_MS = 90_000
 
 interface RawArgs {
   values: Map<string, string>
@@ -138,6 +149,12 @@ export const isInside = (root: string, target: string): boolean => {
 /** A path for display: relative to `root` when inside it, absolute otherwise. */
 export const displayPath = (root: string, target: string): string => (isInside(root, target) ? path.relative(root, target) : target)
 
+/** The machine's IPv4 addresses, so the operator knows what to type into the other side. */
+export const lanAddresses = (): string[] => Object.entries(os.networkInterfaces())
+  .flatMap(([name, list]) => (list ?? [])
+    .filter((entry) => entry.family === 'IPv4' && entry.internal === false)
+    .map((entry) => `${entry.address} (${name})`))
+
 /** Writes timestamped lines to the output stream and, once set, to a log file. */
 export interface Logger {
   say(line: string): void
@@ -196,26 +213,60 @@ export type ParsedSimulatorArgs =
 /** Why `--random` and `--seed` are refused for a profile without `randomize`. */
 const NO_RANDOMIZE = 'needs a profile that implements randomize() (this one does not say which fields are result values)'
 
+/** Why `--host` and `--retry` are refused for an analyzer the receiver connects to. */
+const RECEIVER_CONNECTS: ReadonlyArray<readonly [flag: string, reason: string]> = [
+  ['--host', 'does not apply: this analyzer listens and the receiver connects to it; use --bind for the address to listen on'],
+  ['--retry', 'does not apply: this analyzer listens and reconnecting is up to the receiver; use --bind for the address to listen on and --connect-wait for how long a send waits for the receiver'],
+]
+
+/** The flags only one connection model has: their place in the synopsis, and what they do. */
+const modelFlags = (model: ConnectionModel): { synopsis: string, lines: string[] } => {
+  switch (model.kind) {
+    case 'persistent':
+      return {
+        synopsis: '[--retry <ms>]',
+        lines: [`  --retry <ms>         reconnect delay after a refused connection or a close by the receiver (default ${model.retryMs}; 0 = never)`],
+      }
+    case 'per-message':
+      return {
+        synopsis: '[--probe <ms>] [--pre-send <ms>]',
+        lines: [
+          `  --probe <ms>         idle probe interval: connect, send nothing, close (default ${model.probeMs}; 0 = no probes)`,
+          `  --pre-send <ms>      delay between connecting and sending (default ${model.preSendMs})`,
+        ],
+      }
+    case 'listen':
+      return {
+        synopsis: '[--connect-wait <ms>]',
+        lines: [`  --connect-wait <ms>  how long a send waits for the receiver to connect (default ${DEFAULT_CONNECT_WAIT_MS}; 0 = not at all)`],
+      }
+  }
+}
+
 const simulatorUsage = (profile: SimulatorProfile): string => {
-  const model = profile.connection
+  const { synopsis, lines } = modelFlags(profile.connection)
+  const listens = profile.connection.kind === 'listen'
   const randomizable = profile.randomize !== undefined
-  const modelFlags = model.kind === 'persistent'
-    ? `  --retry <ms>         reconnect delay after a refused connection or a close by the receiver (default ${model.retryMs}; 0 = never)`
-    : [
-        `  --probe <ms>         idle probe interval: connect, send nothing, close (default ${model.probeMs}; 0 = no probes)`,
-        `  --pre-send <ms>      delay between connecting and sending (default ${model.preSendMs})`,
-      ].join('\n')
 
   return [
-    `Usage: simulate [--host <ip>] [--port <n>] [--source <session.jsonl | captures/<dir> | file.hl7>]`,
+    `Usage: simulate [${listens ? '--bind' : '--host'} <ip>] [--port <n>] [--source <session.jsonl | captures/<dir> | file.hl7>]`,
     '                [--gap <ms>|real] [--ack-timeout <ms>] [--chunk <bytes>] [--chunk-gap <ms>]',
-    `                [--patient-id <id>] [--fresh] [--hold <s>] [--out <dir>] [${model.kind === 'persistent' ? '--retry <ms>' : '--probe <ms>] [--pre-send <ms>'}] [--list]`,
+    `                [--patient-id <id>] [--fresh] [--hold <s>] [--out <dir>] ${synopsis} [--list]`,
     ...(randomizable ? ['                [--random] [--seed <n>]'] : []),
     '',
-    `${profile.name} simulator: plays the analyzer and sends captured messages to a real receiver.`,
-    '',
-    '  --host <ip>          the receiver (default 127.0.0.1)',
-    `  --port <n>           the receiver's port (default ${profile.defaults.port})`,
+    ...(listens
+      ? [
+          `${profile.name} simulator: plays the analyzer, waits for a real receiver to connect and sends it captured messages.`,
+          '',
+          `  --bind <ip>          the address to listen on (default ${DEFAULT_BIND}: this machine only; 0.0.0.0: every network)`,
+          `  --port <n>           the port to listen on (default ${profile.defaults.port}; 0 = any free port)`,
+        ]
+      : [
+          `${profile.name} simulator: plays the analyzer and sends captured messages to a real receiver.`,
+          '',
+          '  --host <ip>          the receiver (default 127.0.0.1)',
+          `  --port <n>           the receiver's port (default ${profile.defaults.port})`,
+        ]),
     '  --source <path>      messages to send (default fixtures/session.jsonl under the plugin directory;',
     '                       a relative path is taken from the current directory)',
     `  --gap <ms>|real      pause between messages sent in one command (default ${profile.defaults.gapMs}; real = the captured gaps)`,
@@ -233,7 +284,7 @@ const simulatorUsage = (profile: SimulatorProfile): string => {
     '  --hold <s>           keep connections open this long after "q" before exiting (default 0)',
     '  --out <dir>          output directory (default captures/simulate-<date> under the plugin directory;',
     '                       a relative path is taken from the current directory)',
-    modelFlags,
+    ...lines,
     '  --list               print the message list and exit',
     '  --help               this text',
   ].join('\n')
@@ -249,12 +300,22 @@ const simulatorUsage = (profile: SimulatorProfile): string => {
 export const parseSimulatorArgs = (profile: SimulatorProfile, argv: readonly string[], now: Date = new Date()): ParsedSimulatorArgs => {
   const usage = simulatorUsage(profile)
   const model = profile.connection
-  const valued = new Set(['--host', '--port', '--source', '--gap', '--ack-timeout', '--chunk', '--chunk-gap', '--patient-id', '--hold', '--out'])
+  const valued = new Set(['--port', '--source', '--gap', '--ack-timeout', '--chunk', '--chunk-gap', '--patient-id', '--hold', '--out'])
   const switches = new Set(['--fresh', '--list'])
   const refused = new Map<string, string>()
 
-  if (model.kind === 'persistent') valued.add('--retry')
-  else valued.add('--probe').add('--pre-send')
+  switch (model.kind) {
+    case 'persistent':
+      valued.add('--host').add('--retry')
+      break
+    case 'per-message':
+      valued.add('--host').add('--probe').add('--pre-send')
+      break
+    case 'listen':
+      valued.add('--bind').add('--connect-wait')
+
+      for (const [flag, reason] of RECEIVER_CONNECTS) refused.set(flag, reason)
+  }
 
   if (profile.randomize !== undefined) {
     valued.add('--seed')
@@ -276,6 +337,10 @@ export const parseSimulatorArgs = (profile: SimulatorProfile, argv: readonly str
     if (problem !== undefined) throw new UsageError(`--patient-id: ${problem}`, usage)
   }
 
+  const bind = get('--bind') ?? DEFAULT_BIND
+
+  if (net.isIP(bind) === 0) throw new UsageError(`--bind must be an IP address of this machine (or 0.0.0.0), got ${JSON.stringify(bind)}`, usage)
+
   const gap = get('--gap') ?? String(profile.defaults.gapMs)
   const sourceArg = get('--source')
   const outArg = get('--out')
@@ -283,7 +348,7 @@ export const parseSimulatorArgs = (profile: SimulatorProfile, argv: readonly str
 
   const options: SimulatorOptions = {
     host: get('--host') ?? '127.0.0.1',
-    port: integer('--port', get('--port') ?? String(profile.defaults.port), 1, 65535, usage),
+    port: integer('--port', get('--port') ?? String(profile.defaults.port), model.kind === 'listen' ? 0 : 1, 65535, usage),
     source: sourceArg === undefined ? path.resolve(profile.rootDir, 'fixtures', 'session.jsonl') : path.resolve(sourceArg),
     outDir: outArg === undefined ? allocateOutDir(path.join(profile.rootDir, 'captures'), 'simulate', now) : path.resolve(outArg),
     gapMs: gap === 'real' ? undefined : integer('--gap', gap, 0, MAX_TIMER_MS, usage),
@@ -299,6 +364,9 @@ export const parseSimulatorArgs = (profile: SimulatorProfile, argv: readonly str
     probeMs: model.kind === 'per-message' ? integer('--probe', get('--probe') ?? String(model.probeMs), 0, MAX_TIMER_MS, usage) : 0,
     preSendMs: model.kind === 'per-message' ? integer('--pre-send', get('--pre-send') ?? String(model.preSendMs), 0, MAX_TIMER_MS, usage) : 0,
     closeAfterAckMs: model.kind === 'per-message' ? model.closeAfterAckMs : 0,
+    ...(model.kind === 'listen'
+      ? { bind, connectWaitMs: integer('--connect-wait', get('--connect-wait') ?? String(DEFAULT_CONNECT_WAIT_MS), 0, MAX_TIMER_MS, usage) }
+      : {}),
   }
 
   return { kind: 'run', options, list: raw.switches.has('--list'), usage }

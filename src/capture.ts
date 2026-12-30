@@ -14,13 +14,12 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
-import os from 'node:os'
 import path from 'node:path'
 
 import { extractMllpFrameBytes, parseMessage, wrapMllp } from '@nxvet/nxst-hl7-parser'
 
 import type { Io, ParsedCaptureArgs } from './cli.ts'
-import { MAX_TIMER_MS, UsageError, createLogger, displayPath, isInside, parseCaptureArgs } from './cli.ts'
+import { MAX_TIMER_MS, UsageError, createLogger, displayPath, isInside, lanAddresses, parseCaptureArgs } from './cli.ts'
 import type { CaptureEvent, FixtureResult } from './fixture.ts'
 import { buildFixture } from './fixture.ts'
 import type { RedactionSpec } from './redact.ts'
@@ -208,12 +207,6 @@ const emptyStats = (): CaptureStats => ({
   incompleteAtClose: 0,
   tally: {},
 })
-
-/** The machine's IPv4 addresses, so the operator knows what to type into the analyzer. */
-const lanAddresses = (): string[] => Object.entries(os.networkInterfaces())
-  .flatMap(([name, list]) => (list ?? [])
-    .filter((entry) => entry.family === 'IPv4' && entry.internal === false)
-    .map((entry) => `${entry.address} (${name})`))
 
 export const createCapture = <Code extends string>(profile: CaptureProfile<Code>, options: CaptureOptions, io: Io): Capture => {
   const clock = (): Date => io.now?.() ?? new Date()

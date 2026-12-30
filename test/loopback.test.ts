@@ -1,20 +1,18 @@
 // In-process loopback: a capture (playing the receiver) and a simulator (playing the analyzer)
 // talk over a real TCP port, with synthetic profiles. This pins the mechanics the plugins rely
 // on: the bytes that arrive are the bytes that were sent, ACKs are matched, timeouts never
-// resend, both connection models behave, the exit code reflects the run, an earlier run's output
-// is never overwritten, and no personal data from the messages reaches the output.
+// resend, both models in which the analyzer connects behave, the exit code reflects the run, an
+// earlier run's output is never overwritten, and no personal data from the messages reaches the
+// output. The model in which the receiver connects is in listen-connect.test.ts.
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 
-import { component, field, findSegment, findSegments, hl7Timestamp, parseMessage } from '@nxvet/nxst-hl7-parser'
+import { component, field, findSegment, findSegments, parseMessage } from '@nxvet/nxst-hl7-parser'
 
-import type { CaptureOptions, CaptureProfile } from '../src/capture.ts'
+import type { CaptureOptions } from '../src/capture.ts'
 import { createCapture } from '../src/capture.ts'
 import type { FieldEdit, RewriteResult } from '../src/edit.ts'
 import { rewriteFields } from '../src/edit.ts'
@@ -22,79 +20,8 @@ import type { RandomValue } from '../src/random.ts'
 import { randomRange, rangePosition } from '../src/random.ts'
 import type { ConnectionModel, SimulatorOptions, SimulatorProfile } from '../src/simulator.ts'
 import { createSimulator } from '../src/simulator.ts'
+import { PII, captureProfile, collect, decode, files, freePort, simulatorProfile, until } from './demo.ts'
 import { CONNECTION, fixture, message, textLine } from './support.ts'
-
-const decode = (bytes: Uint8Array): string => Buffer.from(bytes).toString('utf-8')
-
-const PII = ['Zorblax', 'Blorptooth', 'Quillfeather', 'Marrowind']
-
-const simulatorProfile = (rootDir: string, connection: ConnectionModel): SimulatorProfile => ({
-  name: 'Demo analyzer',
-  prompt: 'demo> ',
-  rootDir,
-  defaults: { port: 0, ackTimeoutMs: 2000, chunkBytes: 0, gapMs: 0 },
-  connection,
-  menuColumns: ['control id', 'patient'],
-  describe: (bytes) => {
-    const segments = parseMessage(decode(bytes))
-    const msh = findSegment(segments, 'MSH')
-    const pid = findSegment(segments, 'PID')
-    const controlId = field(msh, 10).trim()
-    const patient = component(field(pid, 3), 1).trim()
-
-    return {
-      controlId,
-      cells: [controlId || '(none)', patient || '(none)'],
-      summary: `message ${controlId || '(no control id)'} for patient ${patient || '(none)'}`,
-      ackExpected: controlId !== '',
-      tally: { kind: pid === undefined ? 'control' : 'patient' },
-    }
-  },
-  resend: (bytes, now) => rewriteFields(bytes, [{ name: 'MSH-7', segment: 'MSH', field: 7, value: hl7Timestamp(now) }]),
-  fresh: (bytes, now, seen) => {
-    let n = 1
-
-    while (seen.has(`CTRL-F${n}`)) n += 1
-
-    return rewriteFields(bytes, [
-      { name: 'MSH-10', segment: 'MSH', field: 10, value: `CTRL-F${n}` },
-      { name: 'MSH-7', segment: 'MSH', field: 7, value: hl7Timestamp(now) },
-    ])
-  },
-  setPatientId: (bytes, id) => rewriteFields(bytes, [{ name: 'PID-3.1', segment: 'PID', field: 3, component: 1, value: id }]),
-  evaluateAck: (ackText) => {
-    const msa = findSegment(parseMessage(ackText), 'MSA')
-    const code = field(msa, 1).trim()
-
-    return { code, ok: code === 'AA', notes: [`MSA-2 ${field(msa, 2)}`], warnings: code === 'AA' ? [] : ['the receiver did not accept the message'], tally: { code } }
-  },
-})
-
-const captureProfile = (rootDir: string): CaptureProfile => ({
-  name: 'Demo analyzer',
-  rootDir,
-  defaults: { port: 0 },
-  redaction: [
-    { kind: 'petName', segment: 'PID', field: 5, label: (n) => `Pet${n}` },
-    { kind: 'owner', segment: 'PID', field: 21, label: (n) => `Owner${n}` },
-    { kind: 'vet', segment: 'PV1', field: 7, label: () => 'Vet' },
-  ],
-  ackCodes: ['AA', 'AE'],
-  onFrame: (frame, _receivedAt, say) => {
-    const controlId = field(findSegment(parseMessage(decode(frame)), 'MSH'), 10).trim()
-
-    say(`    control id ${controlId || '(none)'}`)
-
-    return {
-      controlId,
-      summary: controlId === '' ? 'would not be acknowledged' : `would upload message ${controlId}`,
-      payloadHash: createHash('sha256').update(frame).digest('hex'),
-      ack: controlId === '' ? null : { code: 'AA', text: 'accepted' },
-      tally: { kind: 'result' },
-    }
-  },
-  buildAck: (_frame, verdict, context) => `MSH|^~\\&|RECEIVER||DEMO||20250310104500||ACK^R01|ACK-${context.sequence}|P|2.4\rMSA|${context.code}|${verdict.controlId}|${verdict.ack?.text ?? ''}\r`,
-})
 
 /** OBX-7 of the synthetic analyzer: `low-high`, where either end may be negative (`-3-3`). */
 const REFERENCE_RANGE = /^(-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)$/
@@ -168,31 +95,6 @@ interface Harness {
   sentFiles: () => Buffer[]
 }
 
-const collect = (): { stream: PassThrough, text: () => string } => {
-  const stream = new PassThrough()
-  let text = ''
-
-  stream.on('data', (chunk: Buffer) => { text += chunk.toString('utf-8') })
-
-  return { stream, text: () => text }
-}
-
-const files = (dir: string, prefix: string): Buffer[] => readdirSync(dir)
-  .filter((name) => name.startsWith(prefix) && name.endsWith('.hl7'))
-  .sort()
-  .map((name) => readFileSync(path.join(dir, name)))
-
-/** A port nobody listens on. */
-const freePort = (): Promise<number> => new Promise((resolve) => {
-  const server = net.createServer()
-
-  server.listen(0, '127.0.0.1', () => {
-    const { port } = server.address() as net.AddressInfo
-
-    server.close(() => resolve(port))
-  })
-})
-
 const setup = async (
   connection: ConnectionModel,
   options: {
@@ -263,16 +165,6 @@ const setup = async (
     captureOutput: captureOut.text,
     rawFiles: () => files(captureDir, 'raw-'),
     sentFiles: () => files(simulatorDir, 'sent-'),
-  }
-}
-
-const until = async (condition: () => boolean, timeoutMs = 3000): Promise<void> => {
-  const deadline = Date.now() + timeoutMs
-
-  while (condition() === false) {
-    if (Date.now() > deadline) throw new Error('condition not met in time')
-
-    await new Promise((resolve) => { setTimeout(resolve, 10) })
   }
 }
 

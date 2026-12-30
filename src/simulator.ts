@@ -1,10 +1,10 @@
-// The instrument simulator: plays an analyzer towards a real receiver (the SyncTool plugin
-// listening on its port), sending messages captured from the real device and checking every ACK.
+// The instrument simulator: plays an analyzer towards a real receiver (the SyncTool plugin),
+// sending messages captured from the real device and checking every ACK.
 //
 // What the analyzer means by its bytes (which message is QC, how an ACK is judged, which fields a
 // resend renews, which fields hold personal data or result values) is instrument semantics and
 // comes from the `SimulatorProfile` the plugin supplies. This module owns the mechanics: loading
-// messages, the interactive mode, the two connection models analyzers use, the send pipeline
+// messages, the interactive mode, the three connection models analyzers use, the send pipeline
 // (random result values included), ACK matching, timeouts, the per-message state, the summary and
 // the exit code.
 //
@@ -21,7 +21,17 @@ import type { Interface } from 'node:readline'
 import { extractMllpFrames, field, findSegment, parseMessage } from '@nxvet/nxst-hl7-parser'
 
 import type { Io, ParsedSimulatorArgs, SourceKind } from './cli.ts'
-import { MAX_TIMER_MS, UsageError, createLogger, displayPath, isInside, parseSimulatorArgs } from './cli.ts'
+import {
+  DEFAULT_BIND,
+  DEFAULT_CONNECT_WAIT_MS,
+  MAX_TIMER_MS,
+  UsageError,
+  createLogger,
+  displayPath,
+  isInside,
+  lanAddresses,
+  parseSimulatorArgs,
+} from './cli.ts'
 import type { RewriteResult } from './edit.ts'
 import { splitChunks, wrapFrame } from './edit.ts'
 import type { Message, MessageSet } from './fixture.ts'
@@ -44,10 +54,14 @@ import { describePatientIdOverride, describeState, formatTable, parseCommand, va
  * - `per-message`: it opens a connection for every result, sends after `preSendMs`, waits for the
  *   ACK and closes `closeAfterAckMs` later; while idle it probes the receiver every `probeMs`
  *   (connect, send nothing, close). A refused connection is a failed send, not retried.
+ * - `listen`: it (or its middleware) listens on its port; the receiver connects and stays connected.
+ *   Messages go out on the newest connection still open. A send without one waits for the receiver
+ *   to connect; reconnecting is up to the receiver.
  */
 export type ConnectionModel =
   | { kind: 'persistent', retryMs: number }
   | { kind: 'per-message', probeMs: number, preSendMs: number, closeAfterAckMs: number }
+  | { kind: 'listen' }
 
 /** What the simulator shows and expects for one message, as the plugin's own parser sees it. */
 export interface Description {
@@ -117,7 +131,9 @@ export interface SimulatorProfile {
 
 /** The options `createSimulator` runs with (see `parseSimulatorArgs` for the command-line form). */
 export interface SimulatorOptions {
+  /** The receiver. Not used by the listen model (see `bind`). */
   host: string
+  /** The receiver's port; in the listen model the port to listen on (0 = any free port, see `Simulator.port`). */
   port: number
   /**
    * A fixture (`.jsonl`), a directory of `raw-NNN.hl7` files, or one message file. On the command
@@ -153,6 +169,10 @@ export interface SimulatorOptions {
   probeMs: number
   preSendMs: number
   closeAfterAckMs: number
+  /** Listen model only: the address to listen on. Default `127.0.0.1`, which only this machine can reach. */
+  bind?: string
+  /** Listen model only: how long a send waits for the receiver to connect. Default 90000; 0 = not at all. */
+  connectWaitMs?: number
 }
 
 export interface SimulatorStats {
@@ -198,17 +218,25 @@ export interface Simulator {
   /**
    * Creates the output directory, prints the settings (and, on a terminal, the list), connects or
    * starts probing. Rejects before connecting or writing anything when the output directory already
-   * holds a simulator run (`sent-NNN.hl7` or `simulate.log`).
+   * holds a simulator run (`sent-NNN.hl7` or `simulate.log`). In the listen model it resolves once
+   * the port is open, without waiting for a receiver, and rejects when the port cannot be opened.
    */
   start(): Promise<void>
   /** Prints the message list with the current state of each message. */
   list(): void
   /** Runs one command line. Returns `quit` when the operator asked to stop; call `finish()` then. */
   run(line: string): Promise<'continue' | 'quit'>
-  /** Waits for in-flight ACKs, prints the summary, closes everything, stops every timer. Idempotent. */
+  /**
+   * Listen model: ends the wait of a send for the receiver, and has later sends not wait at all;
+   * without a connection they fail. No effect in the other models.
+   */
+  stopWaiting(): void
+  /** Waits for in-flight ACKs, prints the summary, closes everything, stops every timer. Idempotent. Implies `stopWaiting()`. */
   finish(): Promise<Summary>
   /** The readline interface whose prompt is redrawn after each output line (terminal mode). */
   attachPrompt(rl: Interface | undefined): void
+  /** The receiver's port; in the listen model the port actually bound, once `start()` has resolved. */
+  readonly port: number
   readonly stats: SimulatorStats
   readonly messages: readonly Message[]
 }
@@ -349,6 +377,8 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
   const probeSockets = new Set<net.Socket>()
   const timers = new Set<NodeJS.Timeout>()
   const sleepers = new Set<() => void>()
+  /** Listen model: the sends waiting for the receiver to connect. */
+  const receiverWaits = new Set<() => void>()
 
   let patientIdOverride = options.patientId
   let randomOn = options.random === true
@@ -358,6 +388,12 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
   let connecting: Promise<Connection | undefined> | undefined
   let reconnectTimer: NodeJS.Timeout | undefined
   let probeTimer: NodeJS.Timeout | undefined
+  let server: net.Server | undefined
+  /** Listen model: the address and port to listen on, then the ones actually bound. */
+  let listenAddress = options.bind ?? DEFAULT_BIND
+  let port = options.port
+  /** Listen model: false once sends must not wait for the receiver any more. */
+  let mayWait = true
   let stopping = false
   let sentCount = 0
   let cursor = 0
@@ -365,12 +401,15 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
   let finishing: Promise<Summary> | undefined
 
   const describeTarget = `${options.host}:${options.port}`
+  const connectWaitMs = options.connectWaitMs ?? DEFAULT_CONNECT_WAIT_MS
 
-  /** A pause that `finish()` can cut short, so nothing waits on a cleared timer. */
-  const sleep = (ms: number): Promise<void> => new Promise((resolve) => {
+  const describeListening = (): string => `${listenAddress.includes(':') ? `[${listenAddress}]` : listenAddress}:${port}`
+
+  /** A pause that `wakeAll` can cut short; `finish()` does, so nothing waits on a cleared timer. */
+  const sleep = (ms: number, waits = sleepers): Promise<void> => new Promise((resolve) => {
     const timer = setTimeout(() => {
       timers.delete(timer)
-      sleepers.delete(wake)
+      waits.delete(wake)
       resolve()
     }, Math.min(ms, MAX_TIMER_MS))
     const wake = (): void => {
@@ -380,8 +419,14 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
     }
 
     timers.add(timer)
-    sleepers.add(wake)
+    waits.add(wake)
   })
+
+  const wakeAll = (waits: Set<() => void>): void => {
+    for (const wake of waits) wake()
+
+    waits.clear()
+  }
 
   const track = (timer: NodeJS.Timeout): NodeJS.Timeout => {
     timers.add(timer)
@@ -582,6 +627,75 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
     for (const frame of frames) onFrame(conn, frame)
   }
 
+  /** Takes over a connected socket, whichever side opened it; it becomes the current connection. */
+  const adopt = (socket: net.Socket): Connection => {
+    connectionCount += 1
+    stats.opened += 1
+
+    let settleDone: () => void = () => {}
+    const done = new Promise<void>((resolveDone) => { settleDone = resolveDone })
+    const conn: Connection = {
+      id: connectionCount,
+      socket,
+      openedAt: nowMs(),
+      buffer: Buffer.alloc(0),
+      pending: [],
+      sent: 0,
+      bytesIn: 0,
+      localCloseAt: undefined,
+      localCloseReason: undefined,
+      peerEndAt: undefined,
+      done,
+      settle: settleDone,
+      settled: false,
+    }
+
+    // Pieces written close together would otherwise be coalesced into one segment.
+    if (options.chunkBytes > 0) socket.setNoDelay(true)
+
+    connections.set(conn.id, conn)
+    current = conn
+    say(model.kind === 'listen'
+      ? `▶ connection #${conn.id} from the receiver at ${socket.remoteAddress}:${socket.remotePort} (${connections.size} open${connections.size > 1 ? '; messages now go to this one' : ''})`
+      : `▶ connection #${conn.id} open to ${describeTarget} (local ${socket.localAddress}:${socket.localPort}; ${connections.size} open)`
+        + (model.kind === 'persistent' && connections.size === 1 ? '; idle until a command sends something, as the analyzer is after power-on' : ''))
+
+    socket.on('data', (chunk: Buffer) => { onChunk(conn, chunk) })
+
+    socket.on('end', () => {
+      conn.peerEndAt = nowMs()
+      say(conn.localCloseAt === undefined
+        ? `◀ connection #${conn.id}: the receiver sent FIN first`
+        : `◀ connection #${conn.id}: the receiver answered our FIN`)
+    })
+
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      say(`✗ connection #${conn.id} error: ${error.code ?? ''} ${error.message}`)
+    })
+
+    socket.on('close', (hadError: boolean) => {
+      const at = nowMs()
+      const byUs = conn.localCloseAt !== undefined && (conn.peerEndAt === undefined || conn.localCloseAt <= conn.peerEndAt)
+
+      connections.delete(conn.id)
+
+      if (byUs) stats.closedByUs += 1
+      else if (hadError) stats.closedWithError += 1
+      else stats.closedByPeer += 1
+
+      say(`◀ connection #${conn.id} closed (${byUs ? `by us, ${conn.localCloseReason ?? ''}` : hadError ? 'with an error' : 'by the receiver'}; `
+        + `open for ${((at - conn.openedAt) / 1000).toFixed(1)} s, ${conn.sent} message(s) sent, ${conn.bytesIn} bytes received; ${connections.size} still open)`)
+
+      dropPending(conn)
+      settle(conn)
+
+      if (current === conn) pickCurrent()
+      if (byUs === false) scheduleReconnect()
+    })
+
+    return conn
+  }
+
   /** One connection attempt; resolves `undefined` when the receiver could not be reached. */
   const openConnection = (): Promise<Connection | undefined> => new Promise((resolve) => {
     const socket = net.createConnection({ host: options.host, port: options.port })
@@ -589,69 +703,7 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
 
     socket.once('connect', () => {
       connected = true
-      connectionCount += 1
-      stats.opened += 1
-
-      let settleDone: () => void = () => {}
-      const done = new Promise<void>((resolveDone) => { settleDone = resolveDone })
-      const conn: Connection = {
-        id: connectionCount,
-        socket,
-        openedAt: nowMs(),
-        buffer: Buffer.alloc(0),
-        pending: [],
-        sent: 0,
-        bytesIn: 0,
-        localCloseAt: undefined,
-        localCloseReason: undefined,
-        peerEndAt: undefined,
-        done,
-        settle: settleDone,
-        settled: false,
-      }
-
-      // Pieces written close together would otherwise be coalesced into one segment.
-      if (options.chunkBytes > 0) socket.setNoDelay(true)
-
-      connections.set(conn.id, conn)
-      current = conn
-      say(`▶ connection #${conn.id} open to ${describeTarget} (local ${socket.localAddress}:${socket.localPort}; ${connections.size} open)`
-        + (model.kind === 'persistent' && connections.size === 1 ? '; idle until a command sends something, as the analyzer is after power-on' : ''))
-
-      socket.on('data', (chunk: Buffer) => { onChunk(conn, chunk) })
-
-      socket.on('end', () => {
-        conn.peerEndAt = nowMs()
-        say(conn.localCloseAt === undefined
-          ? `◀ connection #${conn.id}: the receiver sent FIN first`
-          : `◀ connection #${conn.id}: the receiver answered our FIN`)
-      })
-
-      socket.on('error', (error: NodeJS.ErrnoException) => {
-        say(`✗ connection #${conn.id} error: ${error.code ?? ''} ${error.message}`)
-      })
-
-      socket.on('close', (hadError: boolean) => {
-        const at = nowMs()
-        const byUs = conn.localCloseAt !== undefined && (conn.peerEndAt === undefined || conn.localCloseAt <= conn.peerEndAt)
-
-        connections.delete(conn.id)
-
-        if (byUs) stats.closedByUs += 1
-        else if (hadError) stats.closedWithError += 1
-        else stats.closedByPeer += 1
-
-        say(`◀ connection #${conn.id} closed (${byUs ? `by us, ${conn.localCloseReason ?? ''}` : hadError ? 'with an error' : 'by the receiver'}; `
-          + `open for ${((at - conn.openedAt) / 1000).toFixed(1)} s, ${conn.sent} message(s) sent, ${conn.bytesIn} bytes received; ${connections.size} still open)`)
-
-        dropPending(conn)
-        settle(conn)
-
-        if (current === conn) pickCurrent()
-        if (byUs === false) scheduleReconnect()
-      })
-
-      resolve(conn)
+      resolve(adopt(socket))
     })
 
     socket.once('error', (error: NodeJS.ErrnoException) => {
@@ -687,12 +739,78 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
     return connecting
   }
 
+  /** Listen model: opens the port. Nothing has been logged yet, so a port in use leaves no `simulate.log` behind. */
+  const listen = (): Promise<void> => new Promise((resolve, reject) => {
+    const opening = net.createServer((socket) => {
+      adopt(socket)
+      wakeAll(receiverWaits)
+    })
+
+    server = opening
+    opening.on('error', (error: NodeJS.ErrnoException) => {
+      if (opening.listening) {
+        say(`✗ error while listening: ${error.message}`)
+        return
+      }
+
+      reject(new Error(error.code === 'EADDRINUSE'
+        ? `port ${port} is already in use (by the analyzer's own software, or another simulator?); stop it or choose another --port`
+        : `could not listen on ${describeListening()}: ${error.message}`))
+    })
+    opening.listen(port, listenAddress, () => {
+      const bound = opening.address() as net.AddressInfo
+
+      listenAddress = bound.address
+      port = bound.port
+      resolve()
+    })
+  })
+
+  /** Listen model: the newest connection that can still be written to. */
+  const newestOpen = (): Connection | undefined => [...connections.values()]
+    .filter((conn) => conn.localCloseAt === undefined && conn.socket.destroyed === false && conn.socket.writableEnded === false)
+    .at(-1)
+
+  /** Listen model: the connection to send on. Without one, waits up to `connectWaitMs` for the receiver to connect. */
+  const awaitReceiver = async (): Promise<Connection | undefined> => {
+    const open = newestOpen()
+
+    if (open !== undefined || mayWait === false || connectWaitMs === 0) return open
+
+    say(`  no receiver is connected: waiting up to ${connectWaitMs} ms for it to connect to ${describeListening()}`)
+    await sleep(connectWaitMs, receiverWaits)
+
+    return newestOpen()
+  }
+
+  const stopWaiting = (): void => {
+    mayWait = false
+    wakeAll(receiverWaits)
+  }
+
   const ensureConnection = async (): Promise<Connection | undefined> => {
-    if (model.kind === 'per-message') return openConnection()
+    switch (model.kind) {
+      case 'per-message':
+        return openConnection()
+      case 'listen':
+        return awaitReceiver()
+      case 'persistent':
+        if (current !== undefined && current.socket.destroyed === false && current.socket.writableEnded === false) return current
 
-    if (current !== undefined && current.socket.destroyed === false && current.socket.writableEnded === false) return current
+        return connect()
+    }
+  }
 
-    return connect()
+  /** Why `ensureConnection` came back empty-handed. */
+  const whyNotConnected = (): string => {
+    switch (model.kind) {
+      case 'per-message':
+        return `could not connect to ${describeTarget} (the analyzer does not retry a result)`
+      case 'listen':
+        return mayWait && connectWaitMs > 0 ? `the receiver did not connect within ${connectWaitMs} ms` : 'no receiver is connected'
+      case 'persistent':
+        return `could not connect to ${describeTarget}`
+    }
   }
 
   // ----------------------------------------------------------------------------------------
@@ -769,20 +887,21 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
     say(`  ✗ message #${index} not sent: ${reason}`)
   }
 
-  const send = async (bytes: Buffer, index: number, mode: 'normal' | 'resend', patientId?: string): Promise<void> => {
+  /** Sends one message; resolves false when there was no connection to send it on. */
+  const send = async (bytes: Buffer, index: number, mode: 'normal' | 'resend', patientId?: string): Promise<boolean> => {
     const state = states[index - 1]
     const conn = await ensureConnection()
 
     if (conn === undefined) {
-      noteConnectFailure(index, `could not connect to ${describeTarget}${model.kind === 'per-message' ? ' (the analyzer does not retry a result)' : ''}`)
-      return
+      noteConnectFailure(index, whyNotConnected())
+      return false
     }
 
     if (model.kind === 'per-message' && options.preSendMs > 0) await sleep(options.preSendMs)
 
     if (conn.socket.destroyed || conn.socket.writableEnded) {
       noteConnectFailure(index, `connection #${conn.id} closed before anything was sent`)
-      return
+      return false
     }
 
     const now = clock()
@@ -898,18 +1017,27 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
 
     // One result per connection: the next message waits until this one is acknowledged, timed out or closed.
     if (model.kind === 'per-message') await conn.done
+
+    return true
   }
 
-  const sendIndex = async (index: number, patientId?: string): Promise<void> => {
+  /** Resolves false when the rest of the command would not get anywhere either. */
+  const sendIndex = async (index: number, patientId?: string): Promise<boolean> => {
     const message = messages[index - 1]
 
     if (message === undefined) {
       say(`  ✗ there is no message #${index} (the list has ${messages.length})`)
-      return
+      return true
     }
 
-    await send(message.bytes, index, 'normal', patientId)
+    const connected = await send(message.bytes, index, 'normal', patientId)
+
+    // Listen model: nobody is there, so this message stays the next one for `s` and `a`.
+    if (connected === false && model.kind === 'listen') return false
+
     cursor = index
+
+    return true
   }
 
   const sendSequence = async (indexes: readonly number[], patientId?: string): Promise<void> => {
@@ -922,7 +1050,14 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
         if (gap > 0) await sleep(gap)
       }
 
-      await sendIndex(index, patientId)
+      if (await sendIndex(index, patientId)) continue
+
+      const untried = indexes.length - i - 1
+
+      // Waiting again for each of them would only multiply the wait.
+      if (untried > 0) say(`    the other ${untried} message(s) of this command were not tried`)
+
+      break
     }
   }
 
@@ -956,11 +1091,26 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
   // ----------------------------------------------------------------------------------------
 
   const notAvailable = (): void => {
-    say('  (not available for the per-message connection model: the analyzer opens one connection per result and closes it itself)')
+    say(model.kind === 'listen'
+      ? '  (not available for the listen connection model: the receiver opens the connections, the analyzer only accepts them)'
+      : '  (not available for the per-message connection model: the analyzer opens one connection per result and closes it itself)')
   }
 
   const randomNotAvailable = (): void => {
     say('  (not available: the profile does not describe its result values)')
+  }
+
+  const connectionHelp = (): string[] => {
+    const close = ['  c              close the current connection (FIN)', '  k              destroy the current connection']
+
+    switch (model.kind) {
+      case 'persistent':
+        return ['  n              open another connection (the old one stays open)', ...close]
+      case 'per-message':
+        return ['  n / c / k      not available: one connection per result']
+      case 'listen':
+        return [...close, '  n              not available: the receiver opens the connections']
+    }
   }
 
   const help = (): string => [
@@ -974,9 +1124,7 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
       ? '  rand [on|off]  replace result values with bounded random numbers (r still resends the same values)'
       : '  rand [on|off]  not available: the profile does not describe its result values',
     '  l              print the message list again',
-    ...(model.kind === 'persistent'
-      ? ['  n              open another connection (the old one stays open)', '  c              close the current connection (FIN)', '  k              destroy the current connection']
-      : ['  n / c / k      not available: one connection per result']),
+    ...connectionHelp(),
     '  w <ms>         wait (useful when commands are piped)',
     '  q              finish: wait for ACKs in flight, print the summary, close everything',
   ].join('\n')
@@ -1069,17 +1217,17 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
         return 'continue'
       case 'close':
       case 'destroy': {
-        if (model.kind !== 'persistent') {
+        if (model.kind === 'per-message') {
           notAvailable()
           return 'continue'
         }
 
-        if (current === undefined) {
+        const conn = model.kind === 'listen' ? newestOpen() : current
+
+        if (conn === undefined) {
           say('  (no connection is open)')
           return 'continue'
         }
-
-        const conn = current
 
         conn.localCloseAt = nowMs()
         conn.localCloseReason = command.kind === 'close' ? 'closed by the operator (FIN)' : 'destroyed by the operator'
@@ -1106,6 +1254,18 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
   // Lifecycle
   // ----------------------------------------------------------------------------------------
 
+  /** Who connects to whom, and when, for the `Settings:` line. */
+  const describeConnection = (): string => {
+    switch (model.kind) {
+      case 'persistent':
+        return `receiver ${describeTarget}; persistent connection, ${options.retryMs === 0 ? 'no reconnect' : `reconnect after ${options.retryMs} ms`}`
+      case 'per-message':
+        return `receiver ${describeTarget}; one connection per result, ${options.probeMs === 0 ? 'no probes' : `probe every ${options.probeMs} ms`}, send ${options.preSendMs} ms after connecting, close ${options.closeAfterAckMs} ms after the ACK`
+      case 'listen':
+        return `listening on ${describeListening()} for the receiver to connect; a send ${connectWaitMs === 0 ? 'does not wait for it' : `waits up to ${connectWaitMs} ms for it`}`
+    }
+  }
+
   const start = async (): Promise<void> => {
     fs.mkdirSync(options.outDir, { recursive: true })
 
@@ -1116,6 +1276,8 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
       throw new Error(`output directory ${options.outDir} already holds a simulator run; choose another --out so the sent bytes are not overwritten`)
     }
 
+    if (model.kind === 'listen') await listen()
+
     logger.setLogFile(path.join(options.outDir, 'simulate.log'))
 
     say(`${profile.name} simulator: ${messages.length} message(s) from ${displayPath(profile.rootDir, options.source)} (${sourceKind}); output in ${displayPath(profile.rootDir, options.outDir)}`)
@@ -1124,14 +1286,18 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
       say('! the output directory is not under captures/ of the plugin: sent-NNN.hl7 holds the bytes actually sent (personal data when the source is a real capture); make sure it is not committed')
     }
 
-    say(`Settings: receiver ${describeTarget}; ${model.kind === 'persistent'
-      ? `persistent connection, ${options.retryMs === 0 ? 'no reconnect' : `reconnect after ${options.retryMs} ms`}`
-      : `one connection per result, ${options.probeMs === 0 ? 'no probes' : `probe every ${options.probeMs} ms`}, send ${options.preSendMs} ms after connecting, close ${options.closeAfterAckMs} ms after the ACK`}; `
+    say(`Settings: ${describeConnection()}; `
       + `ACK timeout ${options.ackTimeoutMs} ms (no resend); gap ${options.gapMs === undefined ? 'as captured' : `${options.gapMs} ms`}; `
       + `${options.chunkBytes > 0 ? `frames written in ${options.chunkBytes}-byte pieces ${options.chunkGapMs} ms apart` : 'frames written whole'}; `
       + `${options.fresh ? 'fresh control id and timestamp on every send' : 'control ids and timestamps as in the source'}; `
       + `${patientIdOverride === undefined ? 'patient ids as in the source' : `patient id ${JSON.stringify(patientIdOverride)}`}`
       + (profile.randomize === undefined ? '' : `; ${randomOn ? `random values on (seed ${seed}; --seed ${seed} repeats them)` : 'random values off'}`))
+
+    if (model.kind === 'listen' && /^(127\.|::1$)/.test(listenAddress) === false) {
+      if (listenAddress === '0.0.0.0' || listenAddress === '::') say(`This machine's addresses: ${lanAddresses().join(', ') || '(none found)'}`)
+
+      say('! any machine on the network can connect and receives what this run sends, personal data included when the source is a real capture')
+    }
 
     if (io.isTTY) {
       say('')
@@ -1141,7 +1307,7 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
     }
 
     if (model.kind === 'persistent') await connect()
-    else startProbing()
+    if (model.kind === 'per-message') startProbing()
   }
 
   const waitForPending = async (): Promise<void> => {
@@ -1153,6 +1319,13 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
   const finish = (): Promise<Summary> => {
     finishing ??= (async () => {
       stopping = true
+
+      const cutShort = receiverWaits.size > 0
+
+      stopWaiting()
+
+      // The sends whose wait just ended note their failure before the summary counts it.
+      if (cutShort) await new Promise((resolve) => { setImmediate(resolve) })
 
       if (reconnectTimer !== undefined) {
         untrack(reconnectTimer)
@@ -1183,14 +1356,14 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
 
       say('')
       say('== Summary ==')
-      say(`connections: ${stats.opened} opened; closed by us ${stats.closedByUs}, by the receiver ${stats.closedByPeer}, with an error ${stats.closedWithError}; ${connections.size} still open`)
+      say(`connections: ${stats.opened} opened${model.kind === 'listen' ? ' by the receiver' : ''}; closed by us ${stats.closedByUs}, by the receiver ${stats.closedByPeer}, with an error ${stats.closedWithError}; ${connections.size} still open`)
 
       if (model.kind === 'per-message') {
         say(`probes: ${options.probeMs === 0 ? 'off' : `every ${options.probeMs} ms`}; connected ${stats.probes}, refused ${stats.probeFailed}${stats.probeBytesIn > 0 ? `, ! ${stats.probeBytesIn} byte(s) received on probes` : ''}`)
       }
 
       say(`sent ${stats.sent}: accepted ${stats.matchedOk}, not accepted ${stats.matchedNotOk}, timed out ${stats.timedOut}${stats.timedOutExpected > 0 ? ` (plus ${stats.timedOutExpected} expected)` : ''}, `
-        + `could not connect ${stats.connectFailed}, lost on close ${stats.lostOnClose}, write failed ${stats.writeFailed}`)
+        + `${model.kind === 'listen' ? 'no receiver connected' : 'could not connect'} ${stats.connectFailed}, lost on close ${stats.lostOnClose}, write failed ${stats.writeFailed}`)
       say(`received: unmatched ACKs ${stats.unmatched}, duplicate ACKs ${stats.duplicate}, frames that were not ACKs ${stats.nonAck}, bytes outside frames ${stats.discarded}`)
       say(`ACK codes: ${counted(stats.codes)}`)
 
@@ -1201,6 +1374,8 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
       }
 
       say(`result: ${ok ? 'OK, every message was acknowledged and accepted' : 'FAILED, at least one message was not acknowledged and accepted'} (exit ${ok ? 0 : 1})`)
+
+      server?.close()
 
       for (const conn of connections.values()) {
         conn.localCloseAt ??= at
@@ -1213,10 +1388,7 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
       for (const timer of timers) clearTimeout(timer)
 
       timers.clear()
-
-      for (const wake of sleepers) wake()
-
-      sleepers.clear()
+      wakeAll(sleepers)
 
       return { ok, exitCode: ok ? 0 : 1, stats }
     })()
@@ -1228,8 +1400,10 @@ export const createSimulator = (profile: SimulatorProfile, options: SimulatorOpt
     start,
     list,
     run,
+    stopWaiting,
     finish,
     attachPrompt: (rl) => { logger.attachPrompt(rl) },
+    get port() { return port },
     stats,
     messages,
   }
@@ -1313,11 +1487,27 @@ export const runSimulator = async (profile: SimulatorProfile, argv: readonly str
       .catch((error: unknown) => { process.stderr.write(`command failed: ${(error as Error).message}\n`) })
   }
 
-  rl.on('line', enqueue)
+  // A send may be waiting for the receiver to connect (listen model). An operator who wants out must
+  // not have to sit that out; a script's `q` (or end of input) must, or the script could not wait.
+  const operatorTypes = process.stdin.isTTY === true
+  const quitNow = (): void => {
+    simulator.stopWaiting()
+    enqueue('q')
+  }
+
+  rl.on('line', (line) => {
+    if (operatorTypes && parseCommand(line).kind === 'quit') quitNow()
+    else enqueue(line)
+  })
   // End of input (pipe exhausted, or Ctrl-D) is an implicit quit.
-  rl.on('close', () => { if (quitting === false) enqueue('q') })
+  rl.on('close', () => {
+    if (quitting) return
+
+    if (operatorTypes) quitNow()
+    else enqueue('q')
+  })
   // On a terminal readline swallows Ctrl-C and emits this instead.
-  rl.on('SIGINT', () => { enqueue('q') })
+  rl.on('SIGINT', quitNow)
 
   let interrupts = 0
 
@@ -1326,9 +1516,9 @@ export const runSimulator = async (profile: SimulatorProfile, argv: readonly str
 
     if (interrupts >= 2) process.exit(130)
 
-    enqueue('q')
+    quitNow()
   })
-  process.on('SIGTERM', () => { enqueue('q') })
+  process.on('SIGTERM', quitNow)
 
   try {
     await simulator.start()

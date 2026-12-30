@@ -162,7 +162,7 @@ export const describePatientIdOverride = (value: string | undefined): string => 
 
 /** What happened to one message during this run; shown in the list's status column. */
 export interface MessageState {
-  /** Send attempts, including resends and attempts that could not connect. */
+  /** Send attempts, including resends and attempts that found no connection. */
   sent: number
   /** The last ACK matched to this message: its MSA-1 code and when it arrived (epoch ms). */
   lastAck?: { code: string, atMs: number }
@@ -170,7 +170,7 @@ export interface MessageState {
   pending: number
   /** Sends whose ACK never came. */
   timedOut: number
-  /** Sends that failed because the receiver could not be reached. */
+  /** Sends that failed because the receiver could not be reached, or did not connect. */
   connectFailed: number
 }
 

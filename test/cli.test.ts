@@ -29,6 +29,7 @@ const simulatorProfile = (connection: ConnectionModel): SimulatorProfile => ({
 
 const PERSISTENT = simulatorProfile({ kind: 'persistent', retryMs: 1500 })
 const PER_MESSAGE = simulatorProfile({ kind: 'per-message', probeMs: 10_000, preSendMs: 300, closeAfterAckMs: 3 })
+const LISTENING = simulatorProfile({ kind: 'listen' })
 const RANDOMIZING: SimulatorProfile = { ...PERSISTENT, randomize: (bytes) => ({ bytes: Buffer.from(bytes), applied: [], skipped: [] }) }
 
 const captureProfile: CaptureProfile = {
@@ -213,6 +214,69 @@ describe('parseSimulatorArgs', () => {
     const parsed = parseSimulatorArgs(profile, [], DATE)
 
     assert.equal(parsed.kind === 'run' && parsed.options.outDir, `${first}-2`)
+  })
+})
+
+describe('parseSimulatorArgs for an analyzer the receiver connects to', () => {
+  it('listens on this machine only and waits 90 s by default, and reads --bind, --port and --connect-wait', () => {
+    const cases: Array<[string[], [string, number, number]]> = [
+      [[], ['127.0.0.1', 5100, 90_000]],
+      [['--bind', '0.0.0.0', '--port', '0', '--connect-wait', '0'], ['0.0.0.0', 0, 0]],
+      [['--bind', '::1', '--port', '6000', '--connect-wait', '250'], ['::1', 6000, 250]],
+    ]
+
+    for (const [argv, expected] of cases) {
+      const parsed = parseSimulatorArgs(LISTENING, argv, DATE)
+
+      assert.equal(parsed.kind, 'run')
+
+      if (parsed.kind !== 'run') return
+
+      assert.deepEqual([parsed.options.bind, parsed.options.port, parsed.options.connectWaitMs], expected, argv.join(' '))
+      assert.deepEqual([parsed.options.retryMs, parsed.options.probeMs, parsed.options.preSendMs], [0, 0, 0])
+    }
+  })
+
+  it('refuses --host and --retry, and names the flags to use instead', () => {
+    usageError(() => parseSimulatorArgs(LISTENING, ['--host', '10.1.2.3'], DATE), /^--host does not apply: this analyzer listens and the receiver connects to it; use --bind /)
+    usageError(() => parseSimulatorArgs(LISTENING, ['--retry', '5'], DATE), /^--retry does not apply: .* use --bind .* and --connect-wait /)
+  })
+
+  it('rejects bad values and the flags of the other connection models', () => {
+    for (const value of ['localhost', '10.1.2', '10.1.2.3:5100', '']) {
+      usageError(() => parseSimulatorArgs(LISTENING, ['--bind', value], DATE), /^--bind must be an IP address of this machine \(or 0\.0\.0\.0\), got /)
+    }
+
+    usageError(() => parseSimulatorArgs(LISTENING, ['--bind'], DATE), /--bind needs a value/)
+    usageError(() => parseSimulatorArgs(LISTENING, ['--port', '70000'], DATE), /--port must be an integer between 0 and 65535/)
+    usageError(() => parseSimulatorArgs(LISTENING, ['--connect-wait', 'long'], DATE), /--connect-wait must be an integer between 0 /)
+    usageError(() => parseSimulatorArgs(LISTENING, ['--connect-wait'], DATE), /--connect-wait needs a value/)
+    usageError(() => parseSimulatorArgs(LISTENING, ['--probe', '5'], DATE), /unknown argument "--probe"/)
+    usageError(() => parseSimulatorArgs(LISTENING, ['--pre-send', '5'], DATE), /unknown argument "--pre-send"/)
+  })
+
+  it('leaves the other connection models without --bind, --connect-wait and port 0', () => {
+    for (const profile of [PERSISTENT, PER_MESSAGE]) {
+      const parsed = parseSimulatorArgs(profile, [], DATE)
+
+      assert.equal(parsed.kind === 'run' && ('bind' in parsed.options || 'connectWaitMs' in parsed.options), false)
+      usageError(() => parseSimulatorArgs(profile, ['--bind', '0.0.0.0'], DATE), /unknown argument "--bind"/)
+      usageError(() => parseSimulatorArgs(profile, ['--connect-wait', '5'], DATE), /unknown argument "--connect-wait"/)
+      usageError(() => parseSimulatorArgs(profile, ['--port', '0'], DATE), /--port must be an integer between 1 and 65535/)
+      assert.equal(/--bind|--connect-wait/.test(parsed.usage), false)
+    }
+  })
+
+  it('describes its own flags in the usage text', () => {
+    const { usage } = parseSimulatorArgs(LISTENING, ['--help'], DATE)
+
+    assert.match(usage, /^Usage: simulate \[--bind <ip>\] \[--port <n>\]/)
+    assert.match(usage, /\[--out <dir>\] \[--connect-wait <ms>\] \[--list\]$/m)
+    assert.match(usage, /^Demo analyzer simulator: plays the analyzer, waits for a real receiver to connect and sends it captured messages\.$/m)
+    assert.match(usage, /^ {2}--bind <ip> {10}the address to listen on \(default 127\.0\.0\.1: this machine only; 0\.0\.0\.0: every network\)$/m)
+    assert.match(usage, /^ {2}--port <n> {11}the port to listen on \(default 5100; 0 = any free port\)$/m)
+    assert.match(usage, /^ {2}--connect-wait <ms> {2}how long a send waits for the receiver to connect \(default 90000; 0 = not at all\)$/m)
+    assert.equal(/--host|--retry|--probe|--pre-send/.test(usage), false)
   })
 })
 
