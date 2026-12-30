@@ -1,13 +1,14 @@
-// The live-capture server: listens like the receiver, records every byte a real analyzer sends,
-// answers with the plugin's own ACK, and turns the session into a replay fixture when stopped.
+// The live-capture tool: takes the receiver's place, records every byte a real analyzer sends,
+// answers with the plugin's own ACK, and turns the session into a replay fixture when stopped. It
+// listens for the analyzer, or connects to it when that is what the receiver does.
 //
 // It exists because the SDK's replay harness never really listens: to learn what an analyzer
 // actually does (how it frames, when it closes, what it does without an ACK), something must open
 // a real port and keep the raw bytes. The parsing and the ACK come from the plugin through the
 // `CaptureProfile`, so what is verified is the code that ships. This module owns the mechanics:
-// the server, per-connection buffers, byte-exact raw files, the capture log, the ACK schedule and
-// its deliberate deviations (`--no-ack`, `--ack-code`, `--ack-delay`, `--close-after-ack`),
-// resend detection, the summary, and the fixture with redaction.
+// the server or the outgoing connection, per-connection buffers, byte-exact raw files, the capture
+// log, the ACK schedule and its deliberate deviations (`--no-ack`, `--ack-code`, `--ack-delay`,
+// `--close-after-ack`), resend detection, the summary, and the fixture with redaction.
 //
 // `createCapture` never touches `process`, never exits and never installs signal handlers.
 // `runCapture` is the thin command-line wrapper.
@@ -56,6 +57,19 @@ export interface AckContext<Code extends string = string> {
 }
 
 /**
+ * Which side opens the connection.
+ *
+ * - `listen`: the analyzer connects to the receiver, so the tool listens.
+ * - `connect`: the analyzer (or its middleware) listens and the receiver connects to it, so the tool
+ *   does too: one connection at a time, and again `retryMs` after it was refused or closed (0 = never).
+ *   In the fixture at least `replayWaitMs` pass between two connections. It must be longer than the
+ *   plugin's own reconnect delay: what is replayed before the plugin has reconnected is lost.
+ */
+export type CaptureConnection =
+  | { kind: 'listen' }
+  | { kind: 'connect', retryMs: number, replayWaitMs: number }
+
+/**
  * The instrument semantics of the capture tool. `Code` is the plugin's type for MSA-1 codes; the
  * default `string` keeps the profile easy to write when the plugin does not care.
  */
@@ -64,7 +78,10 @@ export interface CaptureProfile<Code extends string = string> {
   name: string
   /** The plugin directory: default output goes under `captures/`. */
   rootDir: string
-  defaults: { port: number }
+  /** `port` is the port to listen on, or the analyzer's; `host` is the analyzer's address (connect mode only). */
+  defaults: { port: number, host?: string }
+  /** Default `{ kind: 'listen' }`. */
+  connection?: CaptureConnection
   /** Which fields of the captured messages hold personal data, for the fixture. */
   redaction: RedactionSpec
   /** The MSA-1 codes `--ack-code` may force. */
@@ -83,9 +100,13 @@ export interface CaptureProfile<Code extends string = string> {
 
 /** The options `createCapture` runs with (see `parseCaptureArgs` for the command-line form). */
 export interface CaptureOptions {
-  /** 0 lets the system pick a free port (reported by `listen()`). */
+  /** The port to listen on (0 lets the system pick a free one, reported by `start()`), or the analyzer's port. */
   port: number
-  /** Where `raw-NNN.hl7`, `capture.log` and `session.jsonl` are written. Created on `listen()`. */
+  /** Connect mode only: the analyzer's address. Default `profile.defaults.host`. */
+  host?: string
+  /** Connect mode only: the delay before connecting again (0 = never). Default `profile.connection.retryMs`. */
+  retryMs?: number
+  /** Where `raw-NNN.hl7`, `capture.log` and `session.jsonl` are written. Created on `start()`. */
   outDir: string
   /** False = never answer. */
   sendAck: boolean
@@ -139,7 +160,13 @@ export interface CaptureSummary {
 }
 
 export interface Capture {
-  /** Creates the output directory and starts listening; resolves with the port actually bound. */
+  /**
+   * Creates the output directory and starts listening, or connecting, as the profile says. Resolves
+   * with the port actually bound; in connect mode with the analyzer's port, without waiting for the
+   * connection.
+   */
+  start(): Promise<{ port: number }>
+  /** `start()` for a profile that listens; rejects for one that connects. */
   listen(): Promise<{ port: number }>
   /** Prints the summary, writes the fixture, closes everything, stops every timer. Idempotent. */
   stop(): Promise<CaptureSummary>
@@ -224,8 +251,18 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
   const sleepers = new Set<() => void>()
   const startedAt = clock()
   const started = startedAt.getTime()
+  const mode: CaptureConnection = profile.connection ?? { kind: 'listen' }
+  const host = options.host ?? profile.defaults.host
+  const retryMs = options.retryMs ?? (mode.kind === 'connect' ? mode.retryMs : 0)
+
+  if (mode.kind === 'connect' && host === undefined) {
+    throw new Error('createCapture: the address of the analyzer is missing (options.host, or defaults.host in the profile)')
+  }
 
   let server: net.Server | undefined
+  /** Connect mode: a socket that is not connected yet. */
+  let attempt: net.Socket | undefined
+  let stopping = false
   let connectionCount = 0
   let frameCount = 0
   let ackSequence = 0
@@ -428,7 +465,7 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
 
     open.set(socket, conn)
     events.push({ kind: 'connection', connection: conn.id, atMs: at - started })
-    say(`▶ connection #${conn.id} from ${conn.peer} (${open.size} open)`)
+    say(`▶ connection #${conn.id} ${mode.kind === 'connect' ? 'to' : 'from'} ${conn.peer} (${open.size} open)`)
 
     socket.on('data', (chunk: Buffer) => { onChunk(conn, chunk) })
 
@@ -464,21 +501,82 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
         stats.incompleteAtClose += 1
         say(`  ! ${conn.buffer.length} bytes were still buffered without a complete frame (did the analyzer disconnect mid-message?)`)
       }
+
+      if (mode.kind === 'connect') scheduleConnect()
     })
   }
 
-  const listen = (): Promise<{ port: number }> => new Promise((resolve, reject) => {
+  const prepareOutDir = (): void => {
     fs.mkdirSync(options.outDir, { recursive: true })
 
     const occupied = fs.readdirSync(options.outDir).some((name) => /^(raw-\d+\.hl7|capture\.log|session\.jsonl)$/.test(name))
 
     if (occupied) {
-      reject(new Error(`output directory ${options.outDir} already holds a capture; choose another --out so the raw bytes are not overwritten`))
-      return
+      throw new Error(`output directory ${options.outDir} already holds a capture; choose another --out so the raw bytes are not overwritten`)
     }
 
     logger.setLogFile(path.join(options.outDir, 'capture.log'))
+  }
 
+  /** The settings both modes share, printed after the line that says where the tool listens or connects. */
+  const printSettings = (): void => {
+    say(`ACK: ${options.sendAck
+      ? `${options.ackCode === undefined ? "the plugin's own" : `MSA-1 forced to ${options.ackCode}`}${options.ackDelayMs > 0 ? `, ${options.ackDelayMs} ms after each frame` : ''}${options.closeAfterAck ? ', then close' : ''}`
+      : 'never (--no-ack)'}; fixture: ${options.redact ? 'redacted' : '! NOT redacted (--no-redact): do not commit it'}; output in ${displayPath(profile.rootDir, options.outDir)}`)
+
+    // The profile's own switches change the ACK too, so the log must show which were given.
+    const declared = Object.keys(profile.switches ?? {})
+
+    if (declared.length > 0) {
+      const given = declared.filter((flag) => options.switches.has(flag))
+
+      say(`Profile switches: ${given.length > 0 ? given.join(', ') : `none given (available: ${declared.join(', ')})`}`)
+    }
+
+    if (isInside(path.join(profile.rootDir, 'captures'), options.outDir) === false) {
+      say('! the output directory is not under captures/ of the plugin: raw-NNN.hl7 holds personal data; make sure it is not committed')
+    }
+  }
+
+  /** Connect mode: one attempt. The next one follows only once this one has failed or its connection has closed. */
+  const connect = (): void => {
+    if (stopping) return
+
+    const socket = net.createConnection({ host, port: options.port })
+    const failed = (error: NodeJS.ErrnoException): void => {
+      attempt = undefined
+      say(`✗ could not connect to ${host}:${options.port}: ${error.code ?? ''} ${error.message}`)
+      scheduleConnect()
+    }
+
+    attempt = socket
+    socket.once('error', failed)
+    socket.once('connect', () => {
+      attempt = undefined
+      socket.off('error', failed)
+      onConnection(socket)
+    })
+  }
+
+  const scheduleConnect = (): void => {
+    if (stopping) return
+
+    if (retryMs === 0) {
+      say('  not connecting again (--retry 0)')
+      return
+    }
+
+    say(`  connecting again in ${retryMs} ms`)
+    void sleep(retryMs).then(connect)
+  }
+
+  const listen = (): Promise<{ port: number }> => new Promise((resolve, reject) => {
+    if (mode.kind === 'connect') {
+      reject(new Error('listen: this profile connects to the analyzer (connection.kind is "connect"); use start()'))
+      return
+    }
+
+    prepareOutDir()
     server = net.createServer(onConnection)
 
     server.once('error', (error: NodeJS.ErrnoException) => {
@@ -492,31 +590,31 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
       const port = typeof address === 'object' && address !== null ? address.port : options.port
 
       say(`${profile.name} capture listening on 0.0.0.0:${port}; this machine's addresses: ${lanAddresses().join(', ') || '(none found)'}`)
-      say(`ACK: ${options.sendAck
-        ? `${options.ackCode === undefined ? "the plugin's own" : `MSA-1 forced to ${options.ackCode}`}${options.ackDelayMs > 0 ? `, ${options.ackDelayMs} ms after each frame` : ''}${options.closeAfterAck ? ', then close' : ''}`
-        : 'never (--no-ack)'}; fixture: ${options.redact ? 'redacted' : '! NOT redacted (--no-redact): do not commit it'}; output in ${displayPath(profile.rootDir, options.outDir)}`)
-
-      // The profile's own switches change the ACK too, so the log must show which were given.
-      const declared = Object.keys(profile.switches ?? {})
-
-      if (declared.length > 0) {
-        const given = declared.filter((flag) => options.switches.has(flag))
-
-        say(`Profile switches: ${given.length > 0 ? given.join(', ') : `none given (available: ${declared.join(', ')})`}`)
-      }
-
-      if (isInside(path.join(profile.rootDir, 'captures'), options.outDir) === false) {
-        say('! the output directory is not under captures/ of the plugin: raw-NNN.hl7 holds personal data; make sure it is not committed')
-      }
-
+      printSettings()
       say('Point the analyzer at this address and port, run a sample, then stop the capture to write the fixture.')
       resolve({ port })
     })
   })
 
+  const start = async (): Promise<{ port: number }> => {
+    if (mode.kind === 'listen') return listen()
+
+    prepareOutDir()
+    say(`${profile.name} capture connecting to ${host}:${options.port}; ${retryMs === 0 ? 'no second attempt after a refused or closed connection' : `again ${retryMs} ms after a refused or closed connection`}`)
+    printSettings()
+    say(`! results sent to this capture may never reach the real receiver${options.sendAck ? ': they are acknowledged here' : ''}. Stop that receiver first, or use a test setup.`)
+    say('Run a sample on the analyzer, then stop the capture to write the fixture.')
+    connect()
+
+    return { port: options.port }
+  }
+
   const stop = (): Promise<CaptureSummary> => {
     stopped ??= (async () => {
       const at = nowMs()
+
+      stopping = true
+      attempt?.destroy()
 
       say('')
       say('== Capture summary ==')
@@ -533,7 +631,13 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
       if (events.some((event) => event.kind === 'data')) {
         const redactor = options.redact ? createRedactor(profile.redaction) : undefined
 
-        fixture = buildFixture(events, { instrument: profile.name, tool: 'live-capture', capturedAt: startedAt, redactor })
+        fixture = buildFixture(events, {
+          instrument: profile.name,
+          tool: 'live-capture',
+          capturedAt: startedAt,
+          redactor,
+          replayWaitMs: mode.kind === 'connect' ? mode.replayWaitMs : undefined,
+        })
         fixturePath = path.join(options.outDir, 'session.jsonl')
         fs.writeFileSync(fixturePath, fixture.text, 'utf-8')
         say(`fixture → ${displayPath(profile.rootDir, fixturePath)} (${fixture.connections} connection(s), ${fixture.chunks} data step(s)${fixture.serialized ? `; ! connections overlapped, replayed one after another with ${fixture.syntheticCloses} close step(s) added` : ''})`)
@@ -556,12 +660,12 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
         }
       }
 
-      for (const socket of open.keys()) socket.destroy()
+      const sockets = [...open.keys()]
 
-      await new Promise<void>((resolve) => {
-        if (server === undefined) resolve()
-        else server.close(() => resolve())
-      })
+      for (const socket of sockets) socket.destroy()
+
+      if (server === undefined) await Promise.all(sockets.map((socket) => new Promise((resolve) => { socket.once('close', resolve) })))
+      else await new Promise<void>((resolve) => { server?.close(() => resolve()) })
 
       for (const timer of timers) clearTimeout(timer)
 
@@ -577,7 +681,7 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
     return stopped
   }
 
-  return { listen, stop, stats }
+  return { start, listen, stop, stats }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -585,9 +689,9 @@ export const createCapture = <Code extends string>(profile: CaptureProfile<Code>
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Runs the capture tool as a command-line tool: parses `argv`, listens until interrupted, then
- * writes the fixture and exits. Exit codes: 0 on a normal stop; 1 when the port could not be
- * bound or when interrupted twice; 2 usage error.
+ * Runs the capture tool as a command-line tool: parses `argv`, listens (or stays connected to the
+ * analyzer) until interrupted, then writes the fixture and exits. Exit codes: 0 on a normal stop; 1
+ * when the port could not be bound or when interrupted twice; 2 usage error.
  */
 export const runCapture = async <Code extends string>(profile: CaptureProfile<Code>, argv: readonly string[] = process.argv.slice(2)): Promise<never> => {
   const io: Io = { stdout: process.stdout, stderr: process.stderr, isTTY: process.stdout.isTTY === true }
@@ -613,7 +717,7 @@ export const runCapture = async <Code extends string>(profile: CaptureProfile<Co
   const capture = createCapture(profile, parsed.options, io)
 
   try {
-    await capture.listen()
+    await capture.start()
   } catch (error) {
     process.stderr.write(`${(error as Error).message}\n`)
     process.exit(1)

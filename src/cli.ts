@@ -381,15 +381,30 @@ export type ParsedCaptureArgs =
   | { kind: 'run', options: CaptureOptions, usage: string }
 
 const captureUsage = (profile: CaptureProfile<string>): string => {
+  const { connection, defaults } = profile
   const extra = Object.entries(profile.switches ?? {}).map(([flag, help]) => `  ${flag.padEnd(20)} ${help}`)
+  const extraSynopsis = extra.length > 0 ? ` [${Object.keys(profile.switches ?? {}).join('] [')}]` : ''
 
   return [
-    'Usage: live-capture [--port <n>] [--out <dir>] [--no-ack | --ack-code <code>] [--ack-delay <ms>]',
-    `                    [--close-after-ack] [--no-redact]${extra.length > 0 ? ` [${Object.keys(profile.switches ?? {}).join('] [')}]` : ''}`,
-    '',
-    `${profile.name} capture: listens like the receiver, records every byte the analyzer sends, answers with the plugin's ACK.`,
-    '',
-    `  --port <n>           port to listen on (default ${profile.defaults.port})`,
+    ...(connection?.kind === 'connect'
+      ? [
+          `Usage: live-capture ${defaults.host === undefined ? '--host <address>' : '[--host <address>]'} [--port <n>] [--retry <ms>] [--out <dir>]`,
+          `                    [--no-ack | --ack-code <code>] [--ack-delay <ms>] [--close-after-ack] [--no-redact]${extraSynopsis}`,
+          '',
+          `${profile.name} capture: connects to the analyzer like the receiver, records every byte it sends, answers with the plugin's ACK.`,
+          '',
+          `  --host <address>     the analyzer (${defaults.host === undefined ? 'required' : `default ${defaults.host}`})`,
+          `  --port <n>           the analyzer's port (default ${defaults.port})`,
+          `  --retry <ms>         delay before connecting again after a refused or closed connection (default ${connection.retryMs}; 0 = never)`,
+        ]
+      : [
+          'Usage: live-capture [--port <n>] [--out <dir>] [--no-ack | --ack-code <code>] [--ack-delay <ms>]',
+          `                    [--close-after-ack] [--no-redact]${extraSynopsis}`,
+          '',
+          `${profile.name} capture: listens like the receiver, records every byte the analyzer sends, answers with the plugin's ACK.`,
+          '',
+          `  --port <n>           port to listen on (default ${defaults.port})`,
+        ]),
     '  --out <dir>          output directory (default captures/capture-<date> under the plugin directory;',
     '                       a relative path is taken from the current directory)',
     '  --no-ack             never answer (what does the analyzer do without an ACK?)',
@@ -408,10 +423,19 @@ const captureUsage = (profile: CaptureProfile<string>): string => {
  */
 export const parseCaptureArgs = <Code extends string>(profile: CaptureProfile<Code>, argv: readonly string[], now: Date = new Date()): ParsedCaptureArgs => {
   const usage = captureUsage(profile)
+  const { connection } = profile
+  const valued = new Set(['--port', '--out', '--ack-code', '--ack-delay'])
   const switches = new Set(['--no-ack', '--close-after-ack', '--no-redact', ...Object.keys(profile.switches ?? {})])
-  const raw = splitArgs(argv, new Set(['--port', '--out', '--ack-code', '--ack-delay']), switches, usage)
+
+  if (connection?.kind === 'connect') valued.add('--host').add('--retry')
+
+  const raw = splitArgs(argv, valued, switches, usage)
 
   if (raw.help) return { kind: 'help', usage }
+
+  const host = (raw.values.get('--host') ?? profile.defaults.host ?? '').trim()
+
+  if (connection?.kind === 'connect' && host === '') throw new UsageError('--host is required: the address of the analyzer to connect to', usage)
 
   const sendAck = raw.switches.has('--no-ack') === false
   const ackArg = raw.values.get('--ack-code')
@@ -435,7 +459,7 @@ export const parseCaptureArgs = <Code extends string>(profile: CaptureProfile<Co
   const profileSwitches = new Set(Object.keys(profile.switches ?? {}).filter((flag) => raw.switches.has(flag)))
 
   const options: CaptureOptions = {
-    port: integer('--port', raw.values.get('--port') ?? String(profile.defaults.port), 0, 65535, usage),
+    port: integer('--port', raw.values.get('--port') ?? String(profile.defaults.port), connection?.kind === 'connect' ? 1 : 0, 65535, usage),
     outDir: outArg === undefined ? allocateOutDir(path.join(profile.rootDir, 'captures'), 'capture', now) : path.resolve(outArg),
     sendAck,
     ackCode,
@@ -443,6 +467,9 @@ export const parseCaptureArgs = <Code extends string>(profile: CaptureProfile<Co
     closeAfterAck: raw.switches.has('--close-after-ack'),
     redact: raw.switches.has('--no-redact') === false,
     switches: profileSwitches,
+    ...(connection?.kind === 'connect'
+      ? { host, retryMs: integer('--retry', raw.values.get('--retry') ?? String(connection.retryMs), 0, MAX_TIMER_MS, usage) }
+      : {}),
   }
 
   return { kind: 'run', options, usage }

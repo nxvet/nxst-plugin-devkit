@@ -113,6 +113,30 @@ describe('messagesFromFixture with hex chunks', () => {
     assert.deepEqual(set.messages.map((entry) => entry.connection), [1])
   })
 
+  it('counts the connections of a client-mode fixture, which has no connection line, by its closes', () => {
+    const data = (controlId: string): string => textLine(message({ controlId }), 0)
+    const set = messagesFromFixture(fixture(
+      data('A'),
+      '{"delayMs":0,"event":"close"}',
+      '{"delayMs":2000}',
+      '{"delayMs":0,"event":"close"}',
+      '{"delayMs":2000}',
+      '{"delayMs":0,"event":"error","message":"read ECONNRESET"}',
+      '{"delayMs":0,"event":"close"}',
+      data('B'),
+      '{"delayMs":0,"event":"error","message":"read ECONNRESET"}',
+      '{"delayMs":0,"event":"close"}',
+      data('C'),
+    ))
+
+    assert.deepEqual(set.messages.map((entry) => entry.connection), [1, 4, 5], 'connections 2 and 3 carried no data')
+    assert.equal(set.connections, 5)
+
+    const serverMode = messagesFromFixture(fixture(CONNECTION, data('A'), '{"delayMs":0,"event":"close"}', '{"delayMs":0,"event":"close"}', CONNECTION, data('B')))
+
+    assert.deepEqual(serverMode.messages.map((entry) => entry.connection), [1, 2], 'with connection lines, only those count')
+  })
+
   it('reports a frame still open at the end of the file', () => {
     const whole = frame(message({ controlId: 'A' }))
     const set = messagesFromFixture(fixture(CONNECTION, hexLine(whole.subarray(0, whole.length - 2), 0)))
@@ -258,6 +282,63 @@ describe('buildFixture', () => {
     assert.deepEqual(set.messages.map((entry) => controlIdOf(entry.bytes)), ['A', 'B'])
     assert.deepEqual(set.messages.map((entry) => entry.delayMs), [120, 10140 - 120])
     assert.equal(set.connections, 2)
+  })
+
+  it('leaves out the connection steps and pauses long enough for a receiver that connects by itself', () => {
+    const [a, b, c] = ['A', 'B', 'C'].map((controlId) => frame(message({ controlId })))
+    const events: CaptureEvent[] = [
+      { kind: 'connection', connection: 1, atMs: 1000 },
+      { kind: 'data', connection: 1, atMs: 1040, bytes: a },
+      { kind: 'close', connection: 1, atMs: 1100, by: 'peer' },
+      { kind: 'connection', connection: 2, atMs: 1400 },
+      { kind: 'data', connection: 2, atMs: 1410, bytes: b },
+      { kind: 'close', connection: 2, atMs: 1500, by: 'local' },
+      { kind: 'connection', connection: 3, atMs: 9500 },
+      { kind: 'data', connection: 3, atMs: 9520, bytes: c },
+    ]
+    const options = { instrument: 'Demo analyzer', tool: 'live-capture', capturedAt: new Date(0), replayWaitMs: 2000 }
+    const { text } = buildFixture(events, options)
+
+    assert.deepEqual(steps(text), [
+      { delayMs: 40, hex: a.toString('hex') },
+      { delayMs: 60, event: 'close' },
+      { delayMs: 2000 },
+      { delayMs: 10, hex: b.toString('hex') },
+      { delayMs: 90, event: 'close' },
+      { delayMs: 8000 },
+      { delayMs: 20, hex: c.toString('hex') },
+      { delayMs: 500 },
+    ], 'a real gap of 300 ms becomes 2000 ms, one of 8000 ms stays')
+    assert.match(text, /The plugin connects by itself, so there are no connection steps\./)
+    assert.match(text, /At least 2000 ms pass between two connections, .* longer than the plugin's own reconnect delay/)
+    assert.equal(/server-mode/.test(text), false)
+
+    const read = messagesFromFixture(text)
+
+    assert.equal(read.connections, 3)
+    assert.deepEqual(read.messages.map((entry) => [entry.connection, entry.delayMs]), [[1, 40], [2, 2070], [3, 8110]])
+
+    const single = buildFixture(events.slice(0, 3), options).text
+
+    assert.equal(/At least/.test(single), false, 'a single connection needs no pause and no word about one')
+  })
+
+  it('pauses between overlapping connections too', () => {
+    const { text, syntheticCloses } = buildFixture([
+      { kind: 'connection', connection: 1, atMs: 0 },
+      { kind: 'connection', connection: 2, atMs: 10 },
+      { kind: 'data', connection: 1, atMs: 20, bytes: SB },
+      { kind: 'data', connection: 2, atMs: 30, bytes: SB },
+    ], { instrument: 'Demo analyzer', tool: 'live-capture', capturedAt: new Date(0), replayWaitMs: 2000 })
+
+    assert.equal(syntheticCloses, 1)
+    assert.deepEqual(steps(text), [
+      { delayMs: 20, hex: '0b' },
+      { delayMs: 0, event: 'close' },
+      { delayMs: 2000 },
+      { delayMs: 20, hex: '0b' },
+      { delayMs: 500 },
+    ])
   })
 
   it('redacts with the given redactor and leaves no fragment of an original anywhere in the file', () => {

@@ -43,6 +43,8 @@ const captureProfile: CaptureProfile = {
   buildAck: () => 'MSH|^~\\&|R||D||20250310104500||ACK|1|P|2.4\rMSA|AA|CTRL-1\r',
 }
 
+const connectingProfile: CaptureProfile = { ...captureProfile, connection: { kind: 'connect', retryMs: 3000, replayWaitMs: 8000 } }
+
 const usageError = (run: () => unknown, pattern: RegExp): void => {
   assert.throws(run, (error: unknown) => error instanceof UsageError && pattern.test(error.message) && error.usage.includes('Usage:'))
 }
@@ -342,6 +344,59 @@ describe('parseCaptureArgs', () => {
 
     assert.equal(lowerCase.kind === 'run' && lowerCase.options.ackCode, 'ae')
     usageError(() => parseCaptureArgs(captureProfile, ['--ack-code', 'zz'], DATE), /--ack-code must be one of AA, AE, got "zz"/)
+  })
+})
+
+describe('parseCaptureArgs for an analyzer the receiver connects to', () => {
+  it('takes the address, the port and the retry delay from the flags, then from the profile', () => {
+    const withHost: CaptureProfile = { ...connectingProfile, defaults: { port: 5100, host: '10.1.2.3' } }
+    const cases: Array<[CaptureProfile, string[], [string, number, number]]> = [
+      [connectingProfile, ['--host', 'analyzer.example'], ['analyzer.example', 5100, 3000]],
+      [withHost, [], ['10.1.2.3', 5100, 3000]],
+      [withHost, ['--host', '10.9.9.9', '--port', '6000', '--retry', '0'], ['10.9.9.9', 6000, 0]],
+    ]
+
+    for (const [profile, argv, expected] of cases) {
+      const parsed = parseCaptureArgs(profile, argv, DATE)
+
+      assert.equal(parsed.kind, 'run')
+
+      if (parsed.kind !== 'run') return
+
+      assert.deepEqual([parsed.options.host, parsed.options.port, parsed.options.retryMs], expected, argv.join(' '))
+    }
+  })
+
+  it('requires an address and rejects bad values', () => {
+    usageError(() => parseCaptureArgs(connectingProfile, [], DATE), /^--host is required: the address of the analyzer to connect to$/)
+    usageError(() => parseCaptureArgs(connectingProfile, ['--host', ' '], DATE), /^--host is required/)
+    usageError(() => parseCaptureArgs(connectingProfile, ['--host'], DATE), /--host needs a value/)
+    usageError(() => parseCaptureArgs(connectingProfile, ['--host', '10.1.2.3', '--port', '0'], DATE), /--port must be an integer between 1 and 65535/)
+    usageError(() => parseCaptureArgs(connectingProfile, ['--host', '10.1.2.3', '--retry', '-1'], DATE), /--retry must be an integer between 0 /)
+  })
+
+  it('leaves a capture that listens without --host and --retry', () => {
+    for (const profile of [captureProfile, { ...captureProfile, connection: { kind: 'listen' } as const }]) {
+      usageError(() => parseCaptureArgs(profile, ['--host', '10.1.2.3'], DATE), /unknown argument "--host"/)
+      usageError(() => parseCaptureArgs(profile, ['--retry', '5'], DATE), /unknown argument "--retry"/)
+      assert.match(parseCaptureArgs(profile, ['--help'], DATE).usage, /port to listen on/)
+    }
+  })
+
+  it('describes its own flags in the usage text', () => {
+    const { usage } = parseCaptureArgs(connectingProfile, ['--help'], DATE)
+
+    assert.match(usage, /^Usage: live-capture --host <address> \[--port <n>\] \[--retry <ms>\] \[--out <dir>\]$/m)
+    assert.match(usage, /\[--no-redact\] \[--swap-header\]$/m)
+    assert.match(usage, /^Demo analyzer capture: connects to the analyzer like the receiver, /m)
+    assert.match(usage, /^ {2}--host <address> {5}the analyzer \(required\)$/m)
+    assert.match(usage, /^ {2}--port <n> {11}the analyzer's port \(default 5100\)$/m)
+    assert.match(usage, /^ {2}--retry <ms> {9}delay before connecting again after a refused or closed connection \(default 3000; 0 = never\)$/m)
+
+    const withHost = parseCaptureArgs({ ...connectingProfile, defaults: { port: 5100, host: '10.1.2.3' } }, ['--help'], DATE).usage
+
+    assert.match(withHost, /^Usage: live-capture \[--host <address>\]/)
+    assert.match(withHost, /the analyzer \(default 10\.1\.2\.3\)$/m)
   })
 })
 

@@ -11,7 +11,8 @@ import type { TestContext } from 'node:test'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { collect, until } from './demo.ts'
+import { createCapture } from '../src/capture.ts'
+import { captureProfile, collect, until } from './demo.ts'
 import { fixture, message, textLine } from './support.ts'
 
 const SCRIPT = fileURLToPath(new URL('listening-simulator.ts', import.meta.url))
@@ -34,6 +35,7 @@ const run = (t: TestContext, argv: string[] = []) => {
   t.after(() => { child.kill('SIGKILL') })
 
   return {
+    root,
     child,
     output: stdout.text,
     errors: stderr.text,
@@ -43,6 +45,36 @@ const run = (t: TestContext, argv: string[] = []) => {
 }
 
 describe('runSimulator, waiting for the receiver', () => {
+  it('sits the wait out when its commands are piped, then sends and exits 0', async (t) => {
+    const simulator = run(t)
+
+    simulator.child.stdin.end('1 2\nq\n')
+    await simulator.waiting()
+    // `q` and the end of the input are already queued; neither may end the wait.
+    await new Promise((resolve) => { setTimeout(resolve, 100) })
+    assert.equal(simulator.child.exitCode, null)
+
+    const port = Number(/listening on 127\.0\.0\.1:(\d+)/.exec(simulator.output())?.[1])
+    const out = collect()
+    const capture = createCapture({ ...captureProfile(simulator.root), connection: { kind: 'connect', retryMs: 0, replayWaitMs: 0 } }, {
+      host: '127.0.0.1',
+      port,
+      outDir: path.join(simulator.root, 'captures', 'capture'),
+      sendAck: true,
+      ackCode: undefined,
+      ackDelayMs: 0,
+      closeAfterAck: false,
+      redact: true,
+      switches: new Set(),
+    }, { stdout: out.stream, stderr: out.stream, isTTY: false })
+
+    t.after(() => capture.stop())
+    await capture.start()
+
+    assert.equal(await simulator.exited, 0)
+    assert.match(simulator.output(), /sent 2: accepted 2/)
+  })
+
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     it(`ends the wait on ${signal}, prints the summary and exits 1`, { skip: process.platform === 'win32' && 'no signals on Windows' }, async (t) => {
       const simulator = run(t)

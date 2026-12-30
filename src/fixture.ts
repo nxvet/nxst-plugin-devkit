@@ -32,7 +32,10 @@ export interface Message {
 /** The messages read from a source, plus whatever the reader had to drop (never silently). */
 export interface MessageSet {
   messages: Message[]
-  /** Connections seen (fixtures: `connection` lines; data before any such line counts as one). */
+  /**
+   * Connections seen. In a fixture these are the `connection` lines (data before the first one counts
+   * as a connection too); without any such line, a `close` line ends one connection and the next starts.
+   */
   connections: number
   /** Bytes outside any MLLP frame, per connection (counts only, never content). */
   discarded: Array<{ connection: number, bytes: number }>
@@ -99,17 +102,21 @@ export const parseFixtureSteps = (text: string): FixtureStep[] => {
  *
  * Bytes are joined only within one connection (the first chunk of the next connection can never
  * be the second half of a frame cut by a close); a frame still open at a close or at the end of
- * the file is reported in `incomplete`. Data before the first `connection` line (a client-mode
- * plugin's fixture has no such line) is treated as connection 1.
+ * the file is reported in `incomplete`. Data before the first `connection` line is treated as
+ * connection 1. A client-mode plugin's fixture has no such line at all: the plugin connects by itself,
+ * and again after every `close`, so there a `close` without data before it was a connection too.
  */
 export const messagesFromFixture = (text: string): MessageSet => {
   const steps = parseFixtureSteps(text)
+  const clientMode = steps.every((step) => step.kind !== 'connection')
   const messages: Message[] = []
   const discarded: MessageSet['discarded'] = []
   const incomplete: MessageSet['incomplete'] = []
   let connections = 0
   let buffer: Buffer = Buffer.alloc(0)
   let open = false
+  /** The last step was an `error`; the `close` that follows it belongs to the same connection. */
+  let failed = false
   let pendingDelay = 0
 
   const finishConnection = (): void => {
@@ -132,11 +139,15 @@ export const messagesFromFixture = (text: string): MessageSet => {
 
     if (step.kind === 'close' || step.kind === 'error') {
       if (open) finishConnection()
+      else if (clientMode && failed === false) connections += 1
 
+      failed = step.kind === 'error'
       continue
     }
 
     if (step.kind !== 'data') continue
+
+    failed = false
 
     if (open === false) {
       connections += 1
@@ -234,6 +245,14 @@ export interface FixtureOptions {
   capturedAt: Date
   /** Redacts personal data before the bytes are written. Omit only for local debugging. */
   redactor?: Redactor
+  /**
+   * Set this when the receiver connects to the analyzer. In a replay the plugin then opens the
+   * connections itself, so no `connection` steps are written, and at least this many milliseconds pass
+   * between the end of one connection and the start of the next. Anything shorter than the plugin's own
+   * reconnect delay loses data: bytes replayed before the plugin has reconnected go to the old
+   * connection, without an error.
+   */
+  replayWaitMs?: number
   /** The pause after the last step, so the receiver can finish its last upload. Defaults to 500. */
   trailingWaitMs?: number
 }
@@ -274,6 +293,8 @@ const asBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.
  *   - when they do overlap, the replay cannot reproduce it; the connections are written one after
  *     another (closed ones first, those still open at the end last), a `close` is added to every
  *     connection that stayed open while another follows, and the header says so.
+ * With `replayWaitMs` the `connection` steps are left out, and a pause takes the place of every one
+ * but the first.
  */
 export const buildFixture = (events: readonly CaptureEvent[], options: FixtureOptions): FixtureResult => {
   const logs = new Map<number, ConnectionLog>()
@@ -310,7 +331,7 @@ export const buildFixture = (events: readonly CaptureEvent[], options: FixtureOp
     ? [...byOpen.filter((log) => log.closeAt !== undefined), ...byOpen.filter((log) => log.closeAt === undefined)]
     : byOpen
 
-  const { redactor } = options
+  const { redactor, replayWaitMs } = options
   const body: string[] = []
   const writtenStreams: Buffer[] = []
   let chunks = 0
@@ -335,11 +356,16 @@ export const buildFixture = (events: readonly CaptureEvent[], options: FixtureOp
     body.push('')
     body.push(`// Connection #${log.id}: ${dataEvents.length} chunk(s), ${written.length} bytes${redactor === undefined ? '' : ' (redacted)'}, ${ending}.`)
 
+    if (replayWaitMs !== undefined && index > 0) {
+      body.push(JSON.stringify({ delayMs: Math.max(replayWaitMs, Math.round(log.openAt - previousAt)) }))
+      previousAt = log.openAt
+    }
+
     let dataIndex = 0
 
     for (const event of log.events) {
       if (event.kind === 'connection') {
-        step(event.atMs, { event: 'connection' })
+        if (replayWaitMs === undefined) step(event.atMs, { event: 'connection' })
       } else if (event.kind === 'data') {
         const bytes = payloads[dataIndex]
 
@@ -376,7 +402,15 @@ export const buildFixture = (events: readonly CaptureEvent[], options: FixtureOp
   const header = [
     `// Generated by ${options.tool} from a capture of ${options.instrument}.`,
     `// Capture started ${options.capturedAt.toISOString()}; ${order.length} connection(s), ${chunks} data step(s) (chunk boundaries preserved, as hex).`,
-    '// delayMs is the gap since the previous line, in milliseconds, taken from the actual receive times. A server-mode plugin needs a connection step first.',
+    ...(replayWaitMs === undefined
+      ? ['// delayMs is the gap since the previous line, in milliseconds, taken from the actual receive times. A server-mode plugin needs a connection step first.']
+      : ['// delayMs is the gap since the previous line, in milliseconds, taken from the actual receive times. The plugin connects by itself, so there are no connection steps.']),
+    ...(replayWaitMs === undefined || order.length < 2
+      ? []
+      : [
+          `// At least ${replayWaitMs} ms pass between two connections, however short the real gap was. This must be longer than the plugin's own reconnect delay:`,
+          '//   bytes replayed before the plugin has reconnected are lost without an error.',
+        ]),
     ...(redactor === undefined
       ? ['// WARNING: not redacted. This file may contain personal data and must not be committed.']
       : [
@@ -387,7 +421,7 @@ export const buildFixture = (events: readonly CaptureEvent[], options: FixtureOp
           '// WARNING: connections overlapped in the capture. The replay harness delivers bytes to the first open connection only,',
           `//   so the connections are replayed one after another (${syntheticCloses} close step(s) added); the gaps between connections are indicative only.`,
         ]
-      : ['// Connections did not overlap; the capture is replayed on its real timeline.']),
+      : [`// Connections did not overlap; ${replayWaitMs === undefined || order.length < 2 ? 'the capture' : 'each of them'} is replayed on its real timeline.`]),
     ...warnings.map((warning) => `// WARNING: ${warning}`),
     '// Review before committing: only the configured fields are redacted; personal data in other fields or outside any frame is not detected.',
   ]

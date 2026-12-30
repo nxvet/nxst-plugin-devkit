@@ -12,5 +12,5 @@ export type { Io, Logger, LoggerOptions, ParsedCaptureArgs, ParsedSimulatorArgs 
 export { UsageError, allocateOutDir, createLogger, parseCaptureArgs, parseSimulatorArgs } from './cli.ts'
 export type { AckVerdict, ConnectionModel, Description, Simulator, SimulatorOptions, SimulatorProfile, SimulatorStats, Summary } from './simulator.ts'
 export { createSimulator, runSimulator } from './simulator.ts'
-export type { AckContext, Capture, CaptureOptions, CaptureProfile, CaptureStats, CaptureSummary, FrameVerdict } from './capture.ts'
+export type { AckContext, Capture, CaptureConnection, CaptureOptions, CaptureProfile, CaptureStats, CaptureSummary, FrameVerdict } from './capture.ts'
 export { createCapture, runCapture } from './capture.ts'
