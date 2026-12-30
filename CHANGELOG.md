@@ -5,6 +5,35 @@ All notable changes to `@nxvet/nxst-plugin-devkit` are recorded here. The packag
 `CaptureProfile`) and the command-line flags of `runSimulator` / `runCapture` are the public
 contract.
 
+## 1.3.0 — unreleased
+
+Both tools now also work for an analyzer that listens (itself or through its middleware) while the
+receiver connects to it. Profiles written for 1.2.0 behave exactly as before.
+
+### Added
+
+- **Simulator**: the connection model `{ kind: 'listen' }`. The simulator listens on `--port` (0 = any
+  free port) at `--bind` (default `127.0.0.1`, this machine only) and sends on the newest connection
+  still open. A send that finds no receiver waits up to `--connect-wait` (default 90000 ms) and goes
+  out the moment one connects; if none does, it fails and the rest of the command is not tried.
+  Ctrl-C, SIGTERM, or `q` typed on a terminal end the wait at once; piped input does not. `c` and `k`
+  work, `n` does not, and `--host` and `--retry` are usage errors that name the flag to use. For
+  callers of `createSimulator`: the optional `SimulatorOptions.bind` and `connectWaitMs`,
+  `Simulator.port` (the port actually bound) and `Simulator.stopWaiting()`.
+- **Capture**: `CaptureProfile.connection` (type `CaptureConnection`). With
+  `{ kind: 'connect', retryMs, replayWaitMs }` the tool connects to the analyzer at `--host` (or
+  `defaults.host`), one connection at a time, and again `--retry` ms after one was refused or closed.
+  It warns at start that results taken this way may never reach the real receiver. `Capture.start()`
+  serves both directions; `listen()` stays for a capture that listens.
+- **Fixtures**: `FixtureOptions.replayWaitMs`, for a plugin that connects by itself: no `connection`
+  steps, and at least this pause between two connections, because bytes replayed before the plugin has
+  reconnected are lost without an error.
+
+### Changed
+
+- **Fixtures**: in a fixture without any `connection` step, `messagesFromFixture` also counts a
+  connection that closed without carrying data.
+
 ## 1.2.0 — 2026-10-08
 
 ### Added

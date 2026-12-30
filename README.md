@@ -4,14 +4,15 @@ English · [Traditional Chinese](README.zh.md)
 
 Development-time toolkit for [NxVet SyncTool](https://www.npmjs.com/package/@nxvet/nxst-plugin)
 device plugins: an **instrument simulator** that drives a real SyncTool with bytes captured from the
-real analyzer, and a **live-capture server** that records a real analyzer and turns the session into
-a replay fixture.
+real analyzer, and a **live-capture tool** that records a real analyzer and turns the session into a
+replay fixture.
 
 Analyzers are usually borrowed and have to go back. Once they are gone, the SDK's replay harness
 still exercises the plugin's driver, but nothing can reach a running SyncTool: the harness never
-really listens on a port. This package fills that gap. The simulator opens a real TCP connection to
-the plugin's port and behaves the way the analyzer did on the wire; the capture tool is its mirror
-image and is how those bytes and habits were recorded in the first place.
+uses the network. This package fills that gap. The simulator talks to the plugin over a real TCP
+connection and behaves the way the analyzer did on the wire; the capture tool is its mirror image and
+is how those bytes and habits were recorded in the first place. Either side may be the one that
+connects.
 
 - **Instrument semantics stay in the plugin.** Which message is a QC result, how an ACK is judged,
   which fields a resend renews, which fields hold personal data or result values, how the analyzer
@@ -118,17 +119,29 @@ void runSimulator(profile)
 ```
 
 An analyzer that opens one connection per result, closes it after the ACK and probes the receiver
-while idle uses the other connection model:
+while idle:
 
 ```ts
 connection: { kind: 'per-message', probeMs: 10_000, preSendMs: 300, closeAfterAckMs: 3 },
 ```
 
+An analyzer whose middleware listens for the receiver, which connects and stays connected:
+
+```ts
+connection: { kind: 'listen' },
+```
+
+The simulator then listens on `--port`, for this machine only unless `--bind` says otherwise. A send
+that finds no receiver waits for one to connect and goes out the moment it does. After
+`--connect-wait` it fails, and the rest of that command is not tried. Messages go to the newest
+connection still open; reconnecting is up to the receiver. Ctrl-C, SIGTERM, or `q` typed on a
+terminal end a wait at once. A piped `q` does not, so a script can wait for the receiver.
+
 A profile may also implement the optional `randomize`, which says where the result values are and
 lets a run replace them with random numbers (see *Random values* below).
 
 Run it with `node tools/simulate.ts` (or an npm script). On a terminal it connects (or starts
-probing), prints the message list and waits for commands:
+probing, or listening), prints the message list and waits for commands:
 
 ```
   #  type     patient   expected          size    status
@@ -155,7 +168,8 @@ was acknowledged and accepted.
 | `id A123` / `id` / `id -` | set the patient id for every later send / show it / clear it |
 | `rand on` / `rand off` / `rand` | replace the result values of later sends with bounded random numbers / stop / show whether they are on, and the seed (only for a profile with `randomize`; see *Random values*) |
 | `l` | print the list again, with the current status of each message |
-| `n` / `c` / `k` | persistent model only: open another connection, close the current one (FIN), destroy it |
+| `n` | open another connection (persistent model only) |
+| `c` / `k` | close the current connection (FIN) / destroy it (not in the per-message model) |
 | `w 500` | wait 500 ms (for piped runs) |
 | `h` | help |
 | `q` | wait for ACKs in flight, print the summary, close everything |
@@ -167,7 +181,7 @@ something by accident.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--host`, `--port` | `127.0.0.1`, `profile.defaults.port` | the receiver |
+| `--host`, `--port` | `127.0.0.1`, `profile.defaults.port` | the receiver; in the listen model `--port` is the port to listen on (0 = any free port) and `--host` is refused |
 | `--source` | `<rootDir>/fixtures/session.jsonl` | a replay fixture, a directory of `raw-NNN.hl7` files, or one message file; a relative path is taken from the current directory (see *Paths* below) |
 | `--gap <ms>` / `--gap real` | `profile.defaults.gapMs` | pause between messages sent by one command; `real` replays the captured gaps |
 | `--ack-timeout <ms>` | `profile.defaults.ackTimeoutMs` | how long to wait for an ACK; a timeout is logged and never resent |
@@ -178,6 +192,8 @@ something by accident.
 | `--seed <n>` | a new one, printed at start | the seed of the random values, an integer from 0 to 4294967295: the same seed and the same commands send the same values; accepted without `--random` (it applies once `rand on` is typed); only for a profile with `randomize` |
 | `--retry <ms>` | `connection.retryMs` | persistent model: reconnect delay after a refused connection or a close by the receiver (0 = never) |
 | `--probe <ms>`, `--pre-send <ms>` | `connection.probeMs`, `connection.preSendMs` | per-message model: idle probe interval (0 = none) and the delay between connecting and sending |
+| `--bind <ip>` | `127.0.0.1` | listen model: the address to listen on; `0.0.0.0` lets other machines connect (see *Personal data*) |
+| `--connect-wait <ms>` | 90000 | listen model: how long a send waits for the receiver to connect (0 = not at all) |
 | `--hold <s>` | 0 | keep connections open this long after `q` |
 | `--out <dir>` | `<rootDir>/captures/simulate-<date>` | where `sent-NNN.hl7` (the bytes actually sent) and `simulate.log` go; numbered `-2`, `-3` when the day already has results; an explicit directory that already holds `sent-NNN.hl7` or `simulate.log` is refused (exit 1), while a capture's files do not count, so both tools may share one directory |
 | `--list` | – | print the list and exit |
@@ -187,7 +203,7 @@ something by accident.
 | Code | Meaning |
 |---|---|
 | 0 | every message sent was acknowledged with an ACK the profile accepted (`ok: true`) |
-| 1 | at least one message was not: timed out, not accepted, could not connect, write failed |
+| 1 | at least one message was not: timed out, not accepted, no connection, write failed; or the run could not start |
 | 2 | usage error |
 | 130 | interrupted twice |
 
@@ -354,7 +370,9 @@ personal data redacted.
 
 | Flag | Meaning |
 |---|---|
-| `--port <n>` | port to listen on (default `profile.defaults.port`) |
+| `--port <n>` | port to listen on, or the analyzer's port (default `profile.defaults.port`) |
+| `--host <address>` | connect mode (see below): the analyzer; required unless the profile has `defaults.host` |
+| `--retry <ms>` | connect mode: delay before connecting again (default `connection.retryMs`; 0 = never) |
 | `--out <dir>` | output directory (default `<rootDir>/captures/capture-<date>`); refuses to overwrite an earlier capture |
 | `--no-ack` | never answer: what does the analyzer do without an ACK? |
 | `--ack-code <code>` | answer with this MSA-1 code instead of the plugin's (one of `profile.ackCodes`, case-insensitive) |
@@ -365,6 +383,24 @@ personal data redacted.
 
 Resends are detected by control id and compared by raw bytes and by `payloadHash`, so a run shows
 whether the analyzer's "send again" produces identical bytes or new ones.
+
+### When the receiver connects to the analyzer
+
+The capture tool can connect to the analyzer the way the plugin does:
+
+```ts
+defaults: { port: 5100 }, // the analyzer's port; add `host` to have a default address too
+connection: { kind: 'connect', retryMs: 3000, replayWaitMs: 8000 },
+```
+
+It keeps one connection at a time, and connects again `retryMs` after one was refused or closed.
+
+- **Results taken here may never reach the real receiver**: the tool acknowledges them, so the
+  analyzer may count them as delivered. Stop the real receiver first, or use a test setup.
+- **`replayWaitMs` must be longer than the plugin's own reconnect delay.** In a replay the plugin
+  opens the connections itself, so the fixture has no `connection` steps, only a pause of at least
+  `replayWaitMs` between two connections. Bytes replayed before the plugin has reconnected go to the
+  old connection and are lost without an error.
 
 ---
 
@@ -386,9 +422,9 @@ These helpers are what the two tools are built from and can be used on their own
 | Function | Purpose |
 |---|---|
 | `parseFixtureSteps(text)` | the SDK fixture line rules (blank lines and `//` comments skipped, `hex` / `text` data, `connection` / `close` / `error` events, pauses), with the line number in every error |
-| `messagesFromFixture(text)` | the messages of a fixture, each with the connection it arrived on and the gap since the previous one; bytes are joined within one connection only, and anything dropped is reported |
+| `messagesFromFixture(text)` | the messages of a fixture, each with the connection it arrived on and the gap since the previous one; bytes are joined within one connection only, and anything dropped is reported; without `connection` steps, connections are counted by their `close` |
 | `messagesFromRawFiles(files)` | messages from `raw-NNN.hl7` files, sorted by their number |
-| `buildFixture(events, options)` | capture events to a fixture, chunk boundaries preserved; connections that overlapped are replayed one after another and the header says so |
+| `buildFixture(events, options)` | capture events to a fixture, chunk boundaries preserved; connections that overlapped are replayed one after another and the header says so; `replayWaitMs` writes it for a plugin that connects by itself |
 | `createRedactor(spec)` | a redactor for the configured fields (`segment`, `field`, optional `component`, `everyRepetition`, a `when` predicate for generic segments such as OBX); the same original always gets the same placeholder |
 | `numberedLabel(prefix, digits)`, `letteredLabel(prefix)` | ready-made `label` functions for redaction rules: `numberedLabel('TEST-', 4)` gives `TEST-0001`, `TEST-0002`, ... (a wider number simply grows) and `letteredLabel('TestPet')` gives `TestPetA` ... `TestPetZ`, `TestPetAA`, ...; they keep no state, so the same n always gives the same placeholder |
 | `spreadsheetLetters(n)` | the letter sequence behind `letteredLabel`: spreadsheet column names (`A` ... `Z`, `AA` ... `ZZ`, `AAA`, ...), so it never runs out |
@@ -414,6 +450,9 @@ in random mode the names and values `randomize` passes to `randomValue` and the 
 returns. **A profile must not put names, owners or other personal data into those strings.**
 Patient ids are the plugin's own decision (the drivers log them).
 
+A simulator that listens sends to whoever connects. With `--bind 0.0.0.0` that can be any machine on
+the network, so send a redacted fixture there, not a raw capture.
+
 Fixtures written by the capture tool are redacted with the profile's `RedactionSpec`, every other
 byte unchanged, and the header lists how many distinct values were replaced per kind. Review a
 fixture by hand before committing it: only the configured fields are redacted.
@@ -438,6 +477,10 @@ port, then run `printf 'a\nw 1000\nq\n' | node tools/simulate.ts --port <that po
 must be acknowledged, and the simulator must exit with 0. The capture's `--no-ack`, `--ack-code`
 and `--ack-delay` then let you check how the simulator (and the real analyzer's habits it encodes)
 react to a misbehaving receiver.
+
+For an analyzer that listens, the capture connects to the simulator: give it `--host 127.0.0.1` and
+the simulator's `--port`. Either may be started first: the simulator waits for the capture, and the
+capture tries again until the simulator listens.
 
 A profile's `randomize` can be tested without a network or a simulator: call it with a stub
 `RandomValue` (for example `() => '1.00'`, or one that records the inputs it is given) to check which

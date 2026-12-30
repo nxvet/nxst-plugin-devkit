@@ -3,12 +3,12 @@
 [English](README.md) · 繁體中文
 
 給 [NxVet SyncTool](https://www.npmjs.com/package/@nxvet/nxst-plugin) 儀器外掛用的**開發期工具包**：
-一支**儀器模擬機**（拿實機擷取到的位元組去打真的 SyncTool）與一支**實機擷取 server**（收真機的位元組、
+一支**儀器模擬機**（拿實機擷取到的位元組去打真的 SyncTool）與一支**實機擷取工具**（收真機的位元組、
 存成重播用的 fixture）。
 
-儀器通常是借來的、要退回。退回之後 SDK 的重播 harness 仍能測外掛的 driver，但它不會真的開 port，碰不到
-正在執行的 SyncTool。這個套件補的就是這一段：模擬機真的開 TCP 連線連到外掛的 port，照儀器在線路上的習慣
-送訊息；擷取工具是它的鏡像，那些位元組與習慣一開始就是用它錄下來的。
+儀器通常是借來的、要退回。退回之後 SDK 的重播 harness 仍能測外掛的 driver，但它不會真的用到網路，碰不到
+正在執行的 SyncTool。這個套件補的就是這一段：模擬機用真的 TCP 連線跟外掛對話，照儀器在線路上的習慣
+送訊息；擷取工具是它的鏡像，那些位元組與習慣一開始就是用它錄下來的。連線由哪一邊發起都可以。
 
 - **儀器語意留在外掛。** 哪一則是品管、ACK 怎麼判、重送時儀器改哪些欄位、哪幾欄是個資或結果值、儀器怎麼用 TCP——
   全部透過一個 *profile* 物件交給工具包；工具包只負責機制。
@@ -49,27 +49,39 @@ profile 要給：顯示名稱、提示符、外掛目錄（預設的來源與輸
 | `evaluateAck(ackText, sentBytes)` | 判斷一則已用 MSA-2 配對的 ACK：代碼、算不算接受（決定 exit code）、要印的備註與警告 |
 | `randomize(bytes, randomValue)`（選用） | 指出結果值在哪裡：把外掛會上傳的每個檢驗結果值換成 `randomValue({ name, value, low, high })` 的回傳值，並讓儀器由數值推得的欄位（例如異常旗標）跟著新值；`randomValue` 回 `undefined`（不是單純數字）的值原樣保留並列進 `skipped`。沒有它就不能用 `--random` 與 `rand` |
 
-連線模型兩種：`persistent`（開機就連、一直開著、被對端關掉後隔 `retryMs` 重連；可用 `n` / `c` / `k`
-手動開關連線）與 `per-message`（每則結果一條連線、連上 `preSendMs` 後送、ACK 後 `closeAfterAckMs` 關線、
-閒置時每 `probeMs` 探測一次：連上即關、0 bytes）。
+連線模型三種：
+
+- `persistent`：開機就連、一直開著、被對端關掉後隔 `retryMs` 重連；可用 `n` / `c` / `k` 手動開關連線。
+- `per-message`：每則結果一條連線、連上 `preSendMs` 後送、ACK 後 `closeAfterAckMs` 關線、閒置時每
+  `probeMs` 探測一次（連上即關、0 bytes）。
+- `listen`：儀器（或它的中繼軟體）開著 port，由 receiver 連進來並保持連線。模擬機 listen 在 `--port`，
+  預設只有本機連得到（`--bind` 可改）。送出時若沒有 receiver 連著，會等它連進來，一連上就送；等超過
+  `--connect-wait` 就算失敗，同一個指令剩下的訊息也不再試。訊息送到仍開著的最新一條連線，重連由 receiver
+  負責。Ctrl-C、SIGTERM 或在終端機輸入的 `q` 會立刻結束等待；管線輸入的 `q` 不會，所以腳本可以等
+  receiver 連進來。
 
 終端機裡啟動後會列出清單，輸入編號就送那一則；stdin 不是終端機時每一行都是指令，所以可以
 `printf '1 2\nw 500\nq\n' | node tools/simulate.ts` 腳本化，exit code 反映每則是否都拿到被接受的 ACK。
 
 指令：`3` / `3 5 8` 送那幾則、`s [n]`、`a` 全送剩下的、`r` 重送上一則、`… id=A123` 單次改病歷號、
 `id A123` / `id` / `id -` 設定／顯示／取消改寫、`rand on` / `rand off` / `rand` 之後的送出改用隨機結果值／
-改回原值／顯示狀態與 seed（profile 有 `randomize` 才能用）、`l` 重列清單、`n` / `c` / `k`（只有 persistent 模型）、
-`w <ms>` 等待、`h` 說明、`q` 結束。`0`、不認得的字、多餘參數一律拒絕——打錯不能誤送。
+改回原值／顯示狀態與 seed（profile 有 `randomize` 才能用）、`l` 重列清單、`n` 另開一條連線（只有 persistent
+模型）、`c` / `k` 正常關閉／強制中斷目前的連線（per-message 模型沒有）、`w <ms>` 等待、`h` 說明、`q` 結束。
+`0`、不認得的字、多餘參數一律拒絕——打錯不能誤送。
 
-旗標：`--host`、`--port`、`--source`（fixture、raw 檔目錄或單一檔）、`--gap <ms>|real`、`--ack-timeout`、
-`--chunk` / `--chunk-gap`、`--patient-id`、`--fresh`、`--random`（送出前把每個結果值換成有界的亂數）與
-`--seed <n>`（亂數的 seed，0 到 4294967295 的整數；預設每次新取一個並在啟動時印出；兩者都只有 profile 有
-`randomize` 時才能用，否則是參數錯誤）、`--retry`（persistent）、`--probe` / `--pre-send`
-（per-message）、`--hold`、`--out`、`--list`。明確指定的 `--out` 目錄裡若已有 `sent-NNN.hl7` 或 `simulate.log`
-（上一次模擬的結果）會直接拒絕（exit 1），不覆寫；擷取工具的檔案不算，所以兩支工具可以共用同一個目錄。
+旗標：`--host`、`--port`（listen 模型是要 listen 的 port，0 = 任一個空的 port；`--host` 在這個模型是參數錯誤）、
+`--source`（fixture、raw 檔目錄或單一檔）、`--gap <ms>|real`、`--ack-timeout`、`--chunk` / `--chunk-gap`、
+`--patient-id`、`--fresh`、`--random`（送出前把每個結果值換成有界的亂數）與 `--seed <n>`（亂數的 seed，
+0 到 4294967295 的整數；預設每次新取一個並在啟動時印出；兩者都只有 profile 有 `randomize` 時才能用，否則是
+參數錯誤）、`--retry`（persistent）、`--probe` / `--pre-send`（per-message）、`--bind`（listen，預設
+`127.0.0.1`；`0.0.0.0` 讓其他電腦也連得進來，見〈個資〉）、`--connect-wait`（listen，送出時最多等 receiver
+多久，預設 90000 ms，0 = 不等）、`--hold`、`--out`、`--list`。
+明確指定的 `--out` 目錄裡若已有 `sent-NNN.hl7` 或 `simulate.log`（上一次模擬的結果）會直接拒絕（exit 1），
+不覆寫；擷取工具的檔案不算，所以兩支工具可以共用同一個目錄。
 
-Exit code：0 = 每則都拿到 profile 接受的 ACK；1 = 有逾時、不被接受、連不上或寫入失敗；2 = 參數錯；
-130 = 連按兩次 Ctrl-C。`ackExpected` 為 false 的訊息（driver 本來就不回、或沒有 control id）逾時不算失敗。
+Exit code：0 = 每則都拿到 profile 接受的 ACK；1 = 有逾時、不被接受、沒有連線或寫入失敗，或無法啟動；
+2 = 參數錯；130 = 連按兩次 Ctrl-C。`ackExpected` 為 false 的訊息（driver 本來就不回、或沒有 control id）
+逾時不算失敗。
 
 ### 隨機結果值
 
@@ -128,6 +140,24 @@ control id 與時間戳仍是來源裡的值）。要再送同一筆結果用 `r
 
 重送以 control id 偵測，並比對原始位元組與 `payloadHash`，所以看得出儀器的「再送一次」是不是同一份位元組。
 
+### receiver 主動連儀器時
+
+擷取工具也可以跟外掛一樣，主動連到儀器：
+
+```ts
+defaults: { port: 5100 }, // 儀器的 port；加上 host 就有預設位址
+connection: { kind: 'connect', retryMs: 3000, replayWaitMs: 8000 },
+```
+
+位址用 `--host` 給（profile 有 `defaults.host` 時可省略）。同時只有一條連線；連不上或斷線後，隔 `retryMs`
+再連（`--retry` 可改，0 = 不再連）。
+
+- **這裡收下的結果，正式的 receiver 可能永遠收不到**：工具會回 ACK，儀器可能就當作已經送達。先停掉正式的
+  receiver，或用測試環境。
+- **`replayWaitMs` 必須大於外掛自己的重連延遲。** 重播時連線由外掛自己發起，所以 fixture 裡沒有 `connection`
+  步驟，只有兩條連線之間至少 `replayWaitMs` 的等待。外掛還沒連回來就重播的位元組會送進舊連線，資料遺失，
+  而且不會有錯誤。
+
 ## 路徑
 
 命令列上給的相對路徑（`--source`、`--out`）一律以目前目錄為準，與一般命令列工具相同；預設值則固定在 profile 的
@@ -138,8 +168,9 @@ npm script 執行時兩者是同一個地方：`npm run simulate -- --source cap
 ## fixture、個資置換、欄位改寫、隨機值
 
 兩支工具底下的純函式也可以單獨用：`parseFixtureSteps`、`messagesFromFixture`、`messagesFromRawFiles`、
-`buildFixture`、`createRedactor`（規則：段落、欄位、成分、每個重複值、針對 OBX 這類通用段落的 `when` 判斷；
-同一原值一律同一代號）、`numberedLabel` 與 `letteredLabel`（現成的規則 `label` 函式：`numberedLabel('TEST-', 4)`
+`buildFixture`（給了 `replayWaitMs`，寫出來的 fixture 就適用於自己發起連線的外掛）、`createRedactor`（規則：
+段落、欄位、成分、每個重複值、針對 OBX 這類通用段落的 `when` 判斷；同一原值一律同一代號）、
+`numberedLabel` 與 `letteredLabel`（現成的規則 `label` 函式：`numberedLabel('TEST-', 4)`
 產生 `TEST-0001`、`TEST-0002`…，數字超過位數就直接變長；`letteredLabel('TestPet')` 產生 `TestPetA`…`TestPetZ`、
 `TestPetAA`…；不留狀態，同一個 n 永遠得到同一個代號）、`spreadsheetLetters`（`letteredLabel` 用的字母序列，
 也就是試算表的欄名 `A`…`Z`、`AA`…`ZZ`、`AAA`…，永遠用不完）、
@@ -162,6 +193,9 @@ npm script 執行時兩者是同一個地方：`npm run simulate -- --source cap
 `skipped`——**profile 不得把姓名、飼主等個資放進這些字串**。病歷號要不要印是外掛自己的決定（driver 的日誌本來
 就印）。
 
+listen 模型的模擬機會把訊息送給任何連進來的對象。用了 `--bind 0.0.0.0`，同網段的電腦都連得進來，這時請送
+已置換個資的 fixture，不要送原始擷取。
+
 擷取工具寫出的 fixture 會依 profile 的 `RedactionSpec` 置換個資，其餘位元組不變，檔頭列出每一類置換了幾個
 相異值。commit 前請人工再看一次：只有設定到的欄位會被置換。
 
@@ -177,6 +211,9 @@ npm script 執行時兩者是同一個地方：`npm run simulate -- --source cap
 `printf 'a\nw 1000\nq\n' | node tools/simulate.ts --port <那個 port>`。擷取端的 `raw-NNN.hl7` 必須與模擬機的
 `sent-NNN.hl7` 逐位元組相同、每則都有 ACK、模擬機 exit 0。擷取端的 `--no-ack`、`--ack-code`、`--ack-delay`
 可以再驗模擬機（與它封裝的真機習慣）遇到不乖的 receiver 時的反應。
+
+儀器是 listen 的那一方時，擷取工具改連模擬機的 port（`--host 127.0.0.1 --port <那個 port>`），先啟動哪一支都
+可以：模擬機會等擷取工具連進來，擷取工具也會一直重試到模擬機開好 port。
 
 profile 的 `randomize` 不需要網路或模擬機就能測：用假的 `RandomValue`（例如 `() => '1.00'`，或記下收到哪些
 輸入的函式）呼叫它，檢查它讀了哪些值、改了哪些位元組；或用 `createRandomValue(seededRandom(1))` 取得可重現、
